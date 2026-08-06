@@ -1,6 +1,15 @@
 ####################################################################################################
 # History
 # Mostly based on tips from https://www.soberkoder.com/unlimited-bash-history/
+#
+# Env vars (per-shell override wins over the global one):
+#   HISTORY_MODE / HISTORY_MODE_ZSH = agnostic (default) | shell
+#       agnostic: `h` reports a merged, time-ordered, shell-tagged view across zsh/bash/fish
+#                 via ~/.config/shell/hist-merge (read-only; no history files are modified)
+#       shell:    `h` reports only zsh's own history
+#   HISTORY_SCOPE / HISTORY_SCOPE_ZSH = local (default) | global
+#       local:  use ./.zsh_history if it exists and cwd != HOME, else ~/.zsh_history
+#       global: always ~/.zsh_history
 ####################################################################################################
 
 # Shared HISTFILE settings, applied at startup and by hh when switching HISTFILE
@@ -23,8 +32,8 @@ _hist_apply_settings() {
     setopt APPEND_HISTORY
 }
 
-# If custom ~/.zsh_history in current folder respect it
-if [[ -f "$(pwd)/.zsh_history" && "$(pwd)" != "${HOME}" ]]; then
+# If custom ~/.zsh_history in current folder respect it (unless scoped global)
+if [[ "${HISTORY_SCOPE_ZSH:-${HISTORY_SCOPE:-local}}" == "local" && -f "$(pwd)/.zsh_history" && "$(pwd)" != "${HOME}" ]]; then
     HISTFILE="$(pwd)/.zsh_history"
 else
     HISTFILE="$HOME/.zsh_history"
@@ -49,13 +58,24 @@ If passed nothing, print HISTFILE
 If passed text, search for it in HISTFILE for with ripgrep
 If passed number, print out that line # of HISTFILE
 If passed number + '.', run command at that line number of HISTFILE
-If passed number + '&', run command at that line number of HISTFILE in background
+If passed number + 'b', run command at that line number of HISTFILE in background
 if passed -h, --help, show this help message
+
+Mode (HISTORY_MODE_ZSH, then HISTORY_MODE; default agnostic):
+agnostic = read-only merged view across zsh/bash/fish via hist-merge; shell = zsh only
 EOF
     }
+    local mode="${HISTORY_MODE_ZSH:-${HISTORY_MODE:-agnostic}}"
+    local merge="${HOME}/.config/shell/hist-merge"
+    [[ -x "${merge}" ]] || mode="shell"
     if [[ -n "${1}" ]]; then
         if [[ "${1}" == <-> ]]; then
-            local res=$(fc -ln "${1}" "${1}")
+            local res
+            if [[ "${mode}" == "agnostic" ]]; then
+                res=$("${merge}" --raw "${1}")
+            else
+                res=$(fc -ln "${1}" "${1}")
+            fi
             if [[ "${2}" == '.' ]]; then
                 eval "${res}"
             elif [[ "${2}" == 'b' ]]; then
@@ -68,10 +88,18 @@ EOF
         elif [[ "${1}" == '--help' || "${1}" == '-h' ]]; then
             usage
         else
-            fc -lf 1 | rg "${1}"
+            if [[ "${mode}" == "agnostic" ]]; then
+                "${merge}" | rg "${1}"
+            else
+                fc -lf 1 | rg "${1}"
+            fi
         fi
     else
-        fc -lf 1
+        if [[ "${mode}" == "agnostic" ]]; then
+            "${merge}"
+        else
+            fc -lf 1
+        fi
     fi
 }
 alias h='h_func '
