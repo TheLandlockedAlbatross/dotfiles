@@ -65,3 +65,6 @@
 !.mozilla/firefox/pack_firefox.sh
 !.mozilla/firefox/unpack_firefox.sh
 !.mozilla/firefox/encrypted_MEO_my_profiles.txt
+!.local/
+!.local/share/
+!.local/share/encrypted_MEO_who_setup.tar.zst
