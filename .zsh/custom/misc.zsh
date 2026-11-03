@@ -2,7 +2,7 @@ alias a=alias
 alias n='nvim '
 alias rg="rg --hidden --glob '!.git' --glob '!.svn' --path-separator / "
 alias rp="realpath"
-alias ssh='sshrc'
+command -v sshrc &> /dev/null && alias ssh='sshrc'
 alias v='vim '
 alias vr='vim -R '
 
