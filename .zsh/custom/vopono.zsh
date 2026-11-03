@@ -22,6 +22,10 @@ vp_func() {
     local vopono_bin
     vopono_bin=$(command -v vopono 2>/dev/null)
     [[ -x "$vopono_bin" ]] || vopono_bin="${HOME}/.cargo/bin/vopono"
+    if [[ ! -x "$vopono_bin" ]]; then
+        echo "vp: vopono not installed (cargo install vopono, or your package manager)"
+        return 1
+    fi
     # Shared with m_shuffle so the proximity ordering is identical.
     local mull_cache="${HOME}/.cache/mullvad"
     local relays_cache="${cache_dir}/relays.json"

@@ -1,5 +1,12 @@
 alias m='mullvad '
 m_shuffle_func() {
+    local dep
+    for dep in mullvad jq curl; do
+        if ! command -v "$dep" &> /dev/null; then
+            echo "m_shuffle: required command '$dep' not installed"
+            return 1
+        fi
+    done
     local cache_dir="${HOME}/.cache/mullvad"
     local state_file="${cache_dir}/relay_position"
     local relays_cache="${cache_dir}/relays.json"
@@ -311,6 +318,13 @@ EOF
 alias m_shuffle='m_shuffle_func '
 
 m_exclude_ff_func() {
+    local dep
+    for dep in mullvad-exclude firefox rsync; do
+        if ! command -v "$dep" &> /dev/null; then
+            echo "m_exclude_ff: required command '$dep' not installed"
+            return 1
+        fi
+    done
     local src_profile="$1"
     if [[ -z "$src_profile" ]]; then
         echo "Usage: m_exclude_ff <firefox-profile-name> [url...]"

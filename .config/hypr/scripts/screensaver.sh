@@ -3,15 +3,13 @@
 # Idle-triggered screensaver is handled by the default omarchy-launch-screensaver.
 
 # Exit early if we don't have tte
-command -v tte &>/dev/null || exit 1
+command -v ttfx &>/dev/null || exit 1
 
 # Exit early if screensaver is already running
 pgrep -f org.omarchy.screensaver && exit 0
 
 # Respect screensaver toggle
 [[ -f ~/.local/state/omarchy/toggles/screensaver-off ]] && exit 1
-
-walker -q
 
 launch_on_monitor() {
   local m="$1"
@@ -24,25 +22,31 @@ launch_on_monitor() {
   *Alacritty*)
     hyprctl dispatch exec -- \
       alacritty --class=org.omarchy.screensaver \
-      --config-file ~/.local/share/omarchy/default/alacritty/screensaver.toml \
-      -e omarchy-cmd-screensaver
+      --config-file /usr/share/omarchy/default/alacritty/screensaver.toml \
+      -e omarchy-screensaver
     ;;
   *ghostty*)
     hyprctl dispatch exec -- \
       ghostty --class=org.omarchy.screensaver \
-      --config-file=~/.local/share/omarchy/default/ghostty/screensaver \
+      --config-file=/usr/share/omarchy/default/ghostty/screensaver \
       --font-size=18 \
-      -e omarchy-cmd-screensaver
+      -e omarchy-screensaver
+    ;;
+  *foot*)
+    hyprctl dispatch exec -- \
+      foot --app-id=org.omarchy.screensaver \
+      --config=/usr/share/omarchy/default/foot/screensaver.ini \
+      -e omarchy-screensaver
     ;;
   *kitty*)
     hyprctl dispatch exec -- \
       kitty --class=org.omarchy.screensaver \
       --override font_size=18 \
       --override window_padding_width=0 \
-      -e omarchy-cmd-screensaver
+      -e omarchy-screensaver
     ;;
   *)
-    notify-send "Screensaver only runs in Alacritty, Ghostty, or Kitty"
+    omarchy-notification-send -g ✋ "Screensaver only runs in Alacritty, Foot, Ghostty, or Kitty"
     ;;
   esac
 }
@@ -56,18 +60,18 @@ if (( N <= 1 )); then
     launch_on_monitor "$m"
   done
 else
-  # Multi-monitor: show picker
-  menu=""
+  # Multi-monitor: show picker (walker retired in omarchy 4; use the shell menu)
+  options=()
   for name in $(hyprctl monitors -j | jq -r '.[] | select(.disabled == false) | .name'); do
     if [[ "$name" == "$focused" ]]; then
-      menu+="$name (focused)"$'\n'
+      options+=("$name (focused)")
     else
-      menu+="$name"$'\n'
+      options+=("$name")
     fi
   done
-  menu+="All"
+  options+=("All")
 
-  choice=$(echo -n "$menu" | walker -d -p "Screensaver") || exit 0
+  choice=$(omarchy-menu-select "Screensaver" "${options[@]}") || exit 0
   choice="${choice%% (*}"  # strip " (focused)" suffix
 
   if [[ "$choice" == "All" ]]; then
