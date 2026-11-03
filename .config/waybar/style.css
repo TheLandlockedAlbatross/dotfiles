@@ -44,8 +44,14 @@
 #custom-omarchy,
 #custom-update,
 #custom-clock,
+#custom-weather,
+#language,
+#custom-agents,
+#custom-tailscale,
 #custom-voxtype,
 #custom-screenrecording-indicator,
+#custom-nightlight-indicator,
+#custom-reminder-indicator,
 #custom-idle-indicator,
 #custom-notification-silencing-indicator,
 #screen-display,
@@ -76,12 +82,16 @@
 
 #custom-update,
 #custom-screenrecording-indicator,
+#custom-nightlight-indicator,
+#custom-reminder-indicator,
 #custom-idle-indicator,
 #custom-notification-silencing-indicator {
   font-size: 10px;
 }
 
 #custom-screenrecording-indicator,
+#custom-nightlight-indicator,
+#custom-reminder-indicator,
 #custom-idle-indicator,
 #custom-notification-silencing-indicator {
   padding-bottom: 1px;
