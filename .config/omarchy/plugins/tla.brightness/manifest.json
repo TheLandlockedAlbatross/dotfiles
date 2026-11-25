@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.brightness",
+  "name": "Screen brightness",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "Brightness readout from ~/.config/waybar/screen-brightness.sh; scroll ±1, click -10, right-click +10, middle-click toggles the display off",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Widget.qml" },
+  "barWidget": {
+    "displayName": "Screen brightness",
+    "description": "Port of the waybar custom/screen-brightness module",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

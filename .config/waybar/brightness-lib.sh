@@ -1,20 +1,64 @@
 #!/bin/bash
 # Per-display brightness helpers. Source this file.
-# Routes eDP-1 through brightnessctl; external displays through ddcutil over DDC/CI.
+# Routes the built-in panel (whichever output the kernel backlight belongs to)
+# through brightnessctl; external displays through ddcutil over DDC/CI.
 # Caches last-known value per monitor so the widget can poll without hitting i2c.
 
 CACHE_DIR="/tmp/waybar-brightness"
 BUS_MAP="$CACHE_DIR/bus-map"
 mkdir -p "$CACHE_DIR"
 
-# Sub-floor dimming for the internal panel (eDP-1).
-# The amdgpu backlight bottoms out at brightnessctl 0% but the panel LED still
+# Sub-floor dimming for the internal panel.
+# The backlight bottoms out at brightnessctl 0% but the panel LED still
 # emits light. Below that floor we keep dimming via hyprsunset's gamma (a flat
 # output multiplier) so the screen can go darker than the hardware allows.
 GAMMA_MIN=0           # allow a fully black (but powered) screen; keybind recovers it
 GAMMA_SCROLL_STEP=5   # gamma points per scroll tick
 GAMMA_CLICK_STEP=10   # gamma points per click
 GAMMA_STATE="$CACHE_DIR/edp-gamma"   # our source of truth for the dim level
+
+# Highest backlight percentage the internal panel is driven to. 100 unless this
+# machine says otherwise in brightness-local.sh (untracked, per machine), which
+# is where hardware quirks belong, e.g. a panel that misbehaves at the top end.
+INTERNAL_MAX=100
+[[ -r "${BASH_SOURCE[0]%/*}/brightness-local.sh" ]] && source "${BASH_SOURCE[0]%/*}/brightness-local.sh"
+
+# Name of the built-in panel's output, found rather than assumed: the kernel
+# backlight device hangs off its DRM connector (.../card1/card1-eDP-1), so the
+# connector's name minus the card prefix is the monitor name Hyprland uses.
+# Empty on a machine with no backlight (a desktop), where every display is DDC.
+INTERNAL_MON=""
+for _bl in /sys/class/backlight/*/device; do
+  [[ -e "$_bl" ]] || continue
+  _conn=$(realpath "$_bl" 2>/dev/null)
+  _conn="${_conn##*/}"
+  if [[ "$_conn" =~ ^card[0-9]+-(.+)$ ]]; then
+    INTERNAL_MON="${BASH_REMATCH[1]}"
+    break
+  fi
+done
+# Some backlights (acpi_video, vendor ones) hang off a PCI or platform device
+# instead of a connector; fall back to the first connected laptop-panel output.
+if [[ -z "$INTERNAL_MON" && -n "$(ls -A /sys/class/backlight 2>/dev/null)" ]]; then
+  for _conn in /sys/class/drm/card*-eDP-* /sys/class/drm/card*-LVDS-* /sys/class/drm/card*-DSI-*; do
+    [[ -e "$_conn/status" && "$(< "$_conn/status")" == connected ]] || continue
+    _conn="${_conn##*/}"
+    INTERNAL_MON="${_conn#card*-}"
+    break
+  done
+fi
+unset _bl _conn
+
+# is_internal <monitor> — true for the built-in panel.
+is_internal() { [[ -n "$INTERNAL_MON" && "$1" == "$INTERNAL_MON" ]]; }
+
+# brightness_icon <0-100> -> one of three sun glyphs (low / medium / high).
+brightness_icon() {
+  if (( $1 < 34 )); then printf '\U000F00DE'
+  elif (( $1 < 67 )); then printf '\U000F00DF'
+  else printf '\U000F00E0'
+  fi
+}
 
 # hyprsunset applies gamma asynchronously, so reading it straight back races
 # under rapid input. Track the level in a state file instead; seed from
@@ -72,7 +116,7 @@ ddc_bus_for() {
 # read_brightness <monitor> -> integer 0-100 on stdout, or nothing.
 read_brightness() {
   local mon="$1"
-  if [[ "$mon" == "eDP-1" ]]; then
+  if is_internal "$mon"; then
     brightnessctl -m 2>/dev/null | cut -d, -f4 | tr -d '%'
     return
   fi
@@ -96,7 +140,8 @@ set_brightness() {
   local mon="$1" val="$2"
   (( val < 0 )) && val=0
   (( val > 100 )) && val=100
-  if [[ "$mon" == "eDP-1" ]]; then
+  if is_internal "$mon"; then
+    (( val > INTERNAL_MAX )) && val=$INTERNAL_MAX
     brightnessctl set "${val}%" >/dev/null
   else
     local bus
@@ -109,11 +154,11 @@ set_brightness() {
   echo "$val"
 }
 
-# Combined dim control for eDP-1: backlight first, then gamma below the floor.
+# Combined dim control for the internal panel: backlight first, then gamma below the floor.
 # Invariant: gamma is only reduced when backlight == 0, and is restored to 100
 # before backlight rises again, so the two never fight. Sets OSD_KIND/OSD_VAL.
-# Usage: edp_dim <signed-delta>   (e.g. +1/-1 for scroll, +10/-10 for click)
-edp_dim() {
+# Usage: internal_dim <signed-delta>   (e.g. +1/-1 for scroll, +10/-10 for click)
+internal_dim() {
   local delta="$1"
   local bl g gstep
   bl=$(brightnessctl -m 2>/dev/null | cut -d, -f4 | tr -d '%')
@@ -128,7 +173,10 @@ edp_dim() {
 
   if (( delta < 0 )); then
     if (( bl > 0 )); then
-      local nb=$(( bl + delta )); (( nb < 0 )) && nb=0
+      local nb=$(( bl + delta ))
+      # Clicks (|delta|>=10) land on the nearest multiple of 5.
+      (( delta <= -10 && nb > 0 )) && nb=$(( (nb + 2) / 5 * 5 ))
+      (( nb < 0 )) && nb=0
       brightnessctl set "${nb}%" >/dev/null
       OSD_KIND=backlight OSD_VAL=$nb
     else
@@ -140,7 +188,10 @@ edp_dim() {
       OSD_VAL=$(gamma_set "$(( g + gstep ))")
       OSD_KIND=gamma
     else
-      local nb=$(( bl + delta )); (( nb > 100 )) && nb=100
+      local nb=$(( bl + delta ))
+      # Clicks (|delta|>=10) land on the nearest multiple of 5.
+      (( delta >= 10 )) && nb=$(( (nb + 2) / 5 * 5 ))
+      (( nb > INTERNAL_MAX )) && nb=$INTERNAL_MAX
       brightnessctl set "${nb}%" >/dev/null
       OSD_KIND=backlight OSD_VAL=$nb
     fi
@@ -148,7 +199,7 @@ edp_dim() {
   pkill -SIGRTMIN+11 waybar 2>/dev/null
 }
 
-# Show the OSD for whatever edp_dim just changed (backlight or gamma).
+# Show the OSD for whatever internal_dim just changed (backlight or gamma).
 show_dim_osd() {
   local mon="$1"
   if [[ "$OSD_KIND" == "gamma" ]]; then

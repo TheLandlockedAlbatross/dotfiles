@@ -10,7 +10,7 @@ fi
 
 # On the internal panel, when the backlight is at its floor and we've dimmed
 # further via gamma, show the gamma level (moon icon) instead.
-if [[ "$mon" == "eDP-1" ]] && (( b == 0 )); then
+if is_internal "$mon" && (( b == 0 )); then
   g=$(gamma_get)
   if (( g < 100 )); then
     echo "{\"text\": \"󰖔 ${g}%\", \"tooltip\": \"Sub-floor dim (gamma) on ${mon}: ${g}%\"}"
@@ -18,4 +18,6 @@ if [[ "$mon" == "eDP-1" ]] && (( b == 0 )); then
   fi
 fi
 
-echo "{\"text\": \"󰖨 ${b}%\", \"tooltip\": \"Brightness on ${mon}: ${b}%\"}"
+max=100
+is_internal "$mon" && max=$INTERNAL_MAX
+echo "{\"text\": \"$(brightness_icon "$b") ${b}%\", \"tooltip\": \"Brightness on ${mon}: ${b}%\", \"max\": ${max}}"
