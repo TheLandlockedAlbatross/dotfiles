@@ -1,0 +1,2 @@
+# Links from CLI tools go straight to Firefox (default is omarchy-launch-browser)
+export BROWSER=firefox
