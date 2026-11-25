@@ -6,8 +6,8 @@ mon=$(target_monitor)
 step="${1:-+1}"
 
 # Internal panel: dim through the backlight, then gamma below the hardware floor.
-if [[ "$mon" == "eDP-1" ]]; then
-  edp_dim "$step"
+if is_internal "$mon"; then
+  internal_dim "$step"
   show_dim_osd "$mon"
   exit 0
 fi
