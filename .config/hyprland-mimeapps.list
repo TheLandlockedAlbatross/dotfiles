@@ -1,0 +1,4 @@
+# Links go straight to Firefox (11/25/26). The omarchy-browser.desktop shim is removed on purpose.
+[Default Applications]
+x-scheme-handler/http=firefox.desktop
+x-scheme-handler/https=firefox.desktop
