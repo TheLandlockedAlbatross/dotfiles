@@ -2,12 +2,7 @@
 # fzf
 ####################################################################################################
 
-# fix inconsisent naming of fd/fdfind
-if [[ -n $(command -v fdfind) ]]; then
-    alias fd='fdfind'
-elif [[ -n $(command -v fd) ]]; then
-    alias fdfind='fd'
-fi
+# fd/fdfind naming fix lives in find.zsh (sourced first)
 
 # regular options
 export FZF_DEFAULT_OPTS="--multi \
