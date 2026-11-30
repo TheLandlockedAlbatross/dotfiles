@@ -66,7 +66,7 @@ BarWidget {
   }
 
   // Monitor descriptions come from lastIpcObject, which Quickshell fills only
-  // after a monitors query; ask for one at start and whenever displays change.
+  // after a monitors query; ask for one at start.
   Component.onCompleted: Hyprland.refreshMonitors()
   // A freshly started shell has no focused workspace until Hyprland sends a
   // workspace event, so the current digit stays unhighlighted until the first
@@ -76,10 +76,25 @@ BarWidget {
     running: true
     onTriggered: { Hyprland.refreshWorkspaces(); Hyprland.refreshMonitors() }
   }
+
+  // True on the bar of the monitor that has focus (and on a bar whose screen
+  // is unknown, since screenName then falls back to the focused monitor).
+  readonly property bool onFocusedMonitor:
+    Hyprland.focusedMonitor !== null && String(Hyprland.focusedMonitor.name || "") === root.screenName
+
+  // Events that leave Quickshell's monitor or workspace lists stale (see
+  // Model.needsRefresh) ask Hyprland again. workspace-map.sh moves a whole
+  // decade at once, one moveworkspacev2 per workspace, so requests within
+  // 50 ms share one query.
+  Timer {
+    id: refreshSoon
+    interval: 50
+    onTriggered: { Hyprland.refreshMonitors(); Hyprland.refreshWorkspaces() }
+  }
   Connections {
     target: Hyprland
     function onRawEvent(event) {
-      if (event.name.indexOf("monitor") === 0) Hyprland.refreshMonitors()
+      if (Model.needsRefresh(event ? event.name : "", root.onFocusedMonitor)) refreshSoon.restart()
     }
   }
 
