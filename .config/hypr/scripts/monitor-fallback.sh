@@ -73,8 +73,29 @@ check_monitors() {
   fi
 
   if ! any_external_connected "$primary"; then
-    hyprctl keyword monitor "$primary, preferred, auto, 2"
+    # Already lit: leave it alone. Re-asserting a mode here is what used to
+    # knock eDP-1 from its configured 1.6 to 2 on every unplug.
+    primary_active "$primary" && return 0
+    hyprctl keyword monitor "$(primary_rule "$primary")"
     swayosd-client --custom-icon video-display --custom-message "$primary enabled (no other displays)"
+  fi
+}
+
+primary_active() {
+  hyprctl monitors -j 2>/dev/null \
+    | jq -e --arg p "$1" 'any(.[]; .name == $p and (.disabled | not))' >/dev/null
+}
+
+# The panel's own line from monitors.conf (mode, position, scale), unless that
+# line is the one disabling it; otherwise let Hyprland pick.
+primary_rule() {
+  local line
+  line=$(sed -n "s/^[[:space:]]*monitor[[:space:]]*=[[:space:]]*\($1[[:space:]]*,.*\)/\1/p" \
+    "${MONITORS_CONF:-$HOME/.config/hypr/monitors.conf}" 2>/dev/null | tail -1)
+  if [[ -n $line && $line != *disable* ]]; then
+    printf '%s\n' "$line"
+  else
+    printf '%s, preferred, auto, auto\n' "$1"
   fi
 }
 
