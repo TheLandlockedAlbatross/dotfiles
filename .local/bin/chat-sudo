@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""chat-sudo: give one Claude Code chat root, and see which chats have it.
+
+  chat-sudo arm [minutes] [--pid N] [--pick]   default 60; 0 = until the chat exits
+  chat-sudo disarm [pid]                       drop one grant, or all of them
+  chat-sudo status [--json [--count]]          --count: grants only, no chat list
+  chat-sudo run <command...>                   what the armed chat calls (also: csudo <command...>)
+
+arm always asks for the password (sudo -k in a terminal, so no sudo ticket is
+used or left behind; the polkit dialog otherwise).
+Typed as `! chat-sudo arm` inside a chat it arms that chat; anywhere else, or
+with --pick, it lists the running chats to choose from. The bar's tla.sudo
+panel arms with --pid.
+The root half lives in /usr/local/libexec/chat-sudo (~/.config/chat-sudo).
+
+The boundary: with no chat armed, nothing running as this user gets root
+through chat-sudo without the password. A grant is a systemd unit plus a
+published file that exist together or not at all, and ending it (disarm,
+expiry, the chat exiting, reboot) kills every process started under it before
+anything else can use it. While a chat is armed, anything running as this
+user can get root through it (edit a file the armed chat executes, type into
+it through herdr), and a root process can move itself out of the grant's
+cgroup: arming accepts that until the grant ends. "Nothing survives" means
+processes: root work handed to another daemon (systemctl start, systemd-run)
+and state a command changed outlive the grant by design. Any process running
+as this user can also raise the arm dialog: before approving it, check that the pid
+and name in the dialog are the chat you meant.
+
+Test hooks: CHAT_SUDO_STATE=<dir> reads grants from <dir> instead of
+/run/chat-sudo; CHAT_SUDO_DRY=1 prints the sudo/pkexec command instead of
+running it (and appends it to CHAT_SUDO_DRY_LOG when that is set).
+"""
+import glob
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+HELPER = "/usr/local/libexec/chat-sudo"
+STATE = os.environ.get("CHAT_SUDO_STATE") or "/run/chat-sudo"
+DRY = os.environ.get("CHAT_SUDO_DRY") == "1"
+DRY_LOG = os.environ.get("CHAT_SUDO_DRY_LOG")
+SESSIONS = os.path.expanduser("~/.claude/sessions")
+TITLE_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "chat-sudo", "titles.json")
+# The hidden herdr session the fleet command pilots chats in; fleet itself
+# reads the same variable.
+FLEET_SESSION = os.environ.get("FLEET_SESSION") or "fleet"
+DEFAULT_MINUTES = 60
+DURATIONS = [("15 minutes", 15), ("1 hour", 60), ("4 hours", 240), ("until the chat exits", 0)]
+
+
+def proc(pid):
+    """(ppid, starttime, uid) of a live process, or None."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return int(rest[1]), rest[19], os.stat(f"/proc/{pid}").st_uid
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_env(pid, names):
+    """The named variables from /proc/<pid>/environ (missing ones left out)."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return {}
+    out = {}
+    for kv in raw.split(b"\0"):
+        key, sep, value = kv.partition(b"=")
+        if sep and key.decode("ascii", "replace") in names:
+            out[key.decode()] = value.decode("utf-8", "replace")
+    return out
+
+
+def herdr_query(sock, *args):
+    """One herdr CLI call against an existing socket. Never starts a server:
+    no socket means no call, and a dead socket answers server_not_running."""
+    try:
+        if not stat.S_ISSOCK(os.stat(sock).st_mode) or not shutil.which("herdr"):
+            return None
+        r = subprocess.run(["herdr"] + list(args), env=dict(os.environ, HERDR_SOCKET_PATH=sock),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+        return json.loads(r.stdout).get("result") if r.returncode == 0 else None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def useful_title(t):
+    """A pane title worth showing: not Claude Code's default title and not the
+    short-lived nf-probe-* titles herdr's own probes set."""
+    t = (t or "").strip()
+    return t if t and t != "Claude Code" and not t.startswith("nf-probe-") else ""
+
+
+def label_chats(out):
+    """Give each chat record a display name a person recognises: the herdr
+    agent name (fleet chats), else its pane's terminal title, else the
+    session name; and fleet=True for chats in the fleet herdr session.
+
+    One `herdr agent list` per socket covers the usual case: each agent carries
+    the Claude session id it runs, which matches the chat's sessionId. A chat
+    the list does not account for gets one `herdr pane get` on its
+    HERDR_PANE_ID, which also resolves old pane-id aliases (w1:p2 for what is
+    now wK:p2). The last useful title per chat is cached, so names hold while
+    a pane is briefly retitled."""
+    env = {pid: proc_env(pid, ("HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_SESSION")) for pid in out}
+    by_session = {}
+    for sock in {e["HERDR_SOCKET_PATH"] for e in env.values() if e.get("HERDR_SOCKET_PATH")}:
+        res = herdr_query(sock, "agent", "list") or {}
+        for a in res.get("agents") or []:
+            sid = (a.get("agent_session") or {}).get("value")
+            if sid:
+                by_session[(sock, sid)] = a
+    try:
+        with open(TITLE_CACHE) as f:
+            cache = json.load(f)
+        if not isinstance(cache, dict):
+            cache = {}
+    except (OSError, ValueError):
+        cache = {}
+    fresh = {}
+    for pid, rec in out.items():
+        e, display = env[pid], ""
+        key = f"{pid}:{rec['_start']}"
+        sock, pane_id = e.get("HERDR_SOCKET_PATH"), e.get("HERDR_PANE_ID")
+        if sock and pane_id:
+            agent = by_session.get((sock, rec.get("sessionId")))
+            if agent is None:
+                agent = (herdr_query(sock, "pane", "get", pane_id) or {}).get("pane") or {}
+            title = useful_title(agent.get("terminal_title_stripped"))
+            if title:
+                fresh[key] = title
+            display = (agent.get("name") or "").strip() or title or cache.get(key, "")
+        if key in cache and key not in fresh:
+            fresh[key] = cache[key]  # still running: keep its last good title
+        rec["display"] = display or str(rec.get("name") or f"pid {pid}")
+        rec["fleet"] = e.get("HERDR_SESSION") == FLEET_SESSION
+    if fresh != cache:
+        try:
+            os.makedirs(os.path.dirname(TITLE_CACHE), exist_ok=True)
+            tmp = TITLE_CACHE + f".{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(fresh, f)
+            os.replace(tmp, TITLE_CACHE)
+        except OSError:
+            pass
+    return out
+
+
+def chats(labels=True):
+    """Running Claude Code chats: {pid: session record}. A session file counts
+    only while its procStart matches the live process, so a file left behind
+    by a killed chat never vouches for whatever reuses its pid."""
+    out = {}
+    for path in glob.glob(os.path.join(SESSIONS, "*.json")):
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+            pid = int(rec["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        info = proc(pid)
+        if info and str(rec.get("procStart")) == info[1]:
+            rec["_start"] = info[1]
+            out[pid] = rec
+    return label_chats(out) if labels else out
+
+
+def own_chat(known):
+    """The chat this command runs under, walking up from our parent. A parent
+    never starts later than its child, so a later start time means a reused
+    pid and the walk stops."""
+    pid, child_start = os.getppid(), None
+    for _ in range(64):
+        info = proc(pid)
+        if info is None or pid <= 1 or (child_start is not None and int(info[1]) > child_start):
+            return None
+        if pid in known:
+            return pid
+        pid, child_start = info[0], int(info[1])
+    return None
+
+
+def helper_has_units():
+    """Whether the installed root helper backs grants with systemd units."""
+    try:
+        with open(HELPER) as f:
+            return "def unpublish(" in f.read()
+    except OSError:
+        return False
+
+
+def unit_alive(g):
+    """A grant from the current helper names its systemd unit's cgroup; it is
+    live only while that cgroup still holds the watcher. A grant without a
+    unit is from the helper before units existed: live while that helper is
+    still installed, dead once the new one is (which ignores such files)."""
+    if "unit" not in g:
+        return not helper_has_units()
+    try:
+        with open(os.path.join("/sys/fs/cgroup" + str(g["cgroup"]), "cgroup.events")) as f:
+            return "populated 1" in f.read()
+    except (OSError, KeyError, TypeError):
+        return False
+
+
+def grants():
+    """Live grants only: the published file, the same chat process, not
+    expired, and (for unit-backed grants) the unit's cgroup still populated.
+    No herdr calls and no session files, so the bar can poll it."""
+    live = []
+    for path in glob.glob(os.path.join(STATE, "*.json")):
+        try:
+            with open(path) as f:
+                g = json.load(f)
+            info = proc(g["pid"])
+            if (info and info[1] == g["start"] and (g["expires"] == 0 or g["expires"] > time.time())
+                    and unit_alive(g)):
+                live.append(g)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(live, key=lambda g: g["armed_at"])
+
+
+def left(g):
+    if g["expires"] == 0:
+        return "∞"
+    secs = max(0, int(g["expires"] - time.time()))
+    if secs >= 3600:
+        return f"{secs // 3600}h{secs % 3600 // 60:02d}"
+    return f"{max(1, -(-secs // 60))}m"
+
+
+def short_path(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def refresh_bar():
+    if shutil.which("omarchy-shell"):
+        subprocess.run(["omarchy-shell", "-q", "tla.sudo", "refresh"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+
+
+def choose(lines, header):
+    """Pick one line with fzf; returns its index or None."""
+    if not shutil.which("fzf"):
+        sys.exit("chat-sudo: --pick needs fzf")
+    r = subprocess.run(["fzf", "--height=50%", "--margin=0", "--reverse", "--no-multi", "--header", header, "--with-nth=2.."],
+                       input="\n".join(f"{i}\t{line}" for i, line in enumerate(lines)),
+                       stdout=subprocess.PIPE, text=True)
+    return int(r.stdout.split("\t", 1)[0]) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def arm(args):
+    usage = "usage: chat-sudo arm [minutes] [--pid N] [--pick]"
+    pick = "--pick" in args
+    args = [a for a in args if a != "--pick"]
+    pid = None
+    if "--pid" in args:
+        i = args.index("--pid")
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            sys.exit(usage)
+        pid = int(args[i + 1])
+        del args[i:i + 2]
+    if len(args) > 1 or (args and not args[0].isdigit()):
+        sys.exit(usage)
+    minutes = int(args[0]) if args else None
+    known = chats()
+    if pid is None and not pick:
+        pid = own_chat(known)
+    if pid is None:
+        if not known:
+            sys.exit("chat-sudo: no Claude Code chats are running")
+        if not sys.stdin.isatty():
+            sys.exit("chat-sudo: not inside a chat; pass --pid or run from a terminal")
+        armed = {g["pid"] for g in grants()}
+        order = sorted(known, key=lambda p: (known[p]["display"].lower(), p))
+        rows = [f"{'armed ' if p in armed else '      '}{known[p]['display'][:28]:<28} {known[p].get('status', ''):<8} "
+                f"{'fleet · ' if known[p]['fleet'] else ''}{short_path(str(known[p].get('cwd', '')))}  (pid {p})"
+                for p in order]
+        i = choose(rows, "Give sudo to which chat?")
+        if i is None:
+            sys.exit(1)
+        pid = order[i]
+        if minutes is None:
+            j = choose([d[0] for d in DURATIONS], "For how long?")
+            if j is None:
+                sys.exit(1)
+            minutes = DURATIONS[j][1]
+    if minutes is None:
+        minutes = DEFAULT_MINUTES
+    if pid not in known:
+        sys.exit(f"chat-sudo: pid {pid} is not a running Claude Code chat")
+    # sudo -k: ask for the password even if this terminal holds a sudo ticket,
+    # and do not leave one behind for whatever runs here next.
+    elevate = ["sudo", "-k"] if sys.stdin.isatty() else ["pkexec"]
+    code = privileged(elevate + [HELPER, "arm", str(pid), str(minutes), known[pid]["display"]])
+    refresh_bar()
+    sys.exit(code)
+
+
+def privileged(cmd):
+    if DRY:
+        print("dry run:", " ".join(cmd))
+        if DRY_LOG:
+            with open(DRY_LOG, "a") as f:
+                f.write(" ".join(cmd) + "\n")
+        return 0
+    return subprocess.run(cmd).returncode
+
+
+def disarm(args):
+    if len(args) > 1 or (args and not args[0].isdigit()):
+        sys.exit("usage: chat-sudo disarm [pid]")
+    code = privileged(["sudo", "-n", HELPER, "disarm"] + args[:1])
+    refresh_bar()
+    sys.exit(code)
+
+
+def status(args):
+    live = grants()
+    if "--json" in args and "--count" in args:
+        # The bar's poll: grants only, no session files and no herdr calls.
+        tip = "\n".join(f"{g['name']}  ·  {left(g)} left  ·  pid {g['pid']}" for g in live)
+        print(json.dumps({"available": True, "armed": bool(live), "count": len(live), "tooltip": tip}))
+        return
+    if "--json" in args:
+        # Every running chat plus any grant whose chat lost its session file,
+        # for the bar's panel. Armed first, then by name and pid, so rows do
+        # not shuffle as chats go busy and idle. Names are the current display
+        # names, so a grant made under an older name reads the same as its row.
+        known = chats()
+        named = lambda g: known[g["pid"]]["display"] if g["pid"] in known else g["name"]
+        tip = "\n".join(f"{named(g)}  ·  {left(g)} left  ·  pid {g['pid']}" for g in live)
+        by_pid = {g["pid"]: g for g in live}
+        rows = []
+        for p, rec in known.items():
+            g = by_pid.get(p)
+            rows.append({"pid": p, "name": rec["display"], "session": str(rec.get("name") or ""),
+                         "fleet": rec["fleet"], "status": str(rec.get("status") or ""),
+                         "cwd": short_path(str(rec.get("cwd") or "")), "armed": bool(g),
+                         "left": left(g) if g else "", "expires": g["expires"] if g else None})
+        for p, g in by_pid.items():
+            if p not in known:
+                rows.append({"pid": p, "name": g["name"], "session": "", "fleet": False, "status": "", "cwd": "",
+                             "armed": True, "left": left(g), "expires": g["expires"]})
+        rows.sort(key=lambda r: (not r["armed"], r["name"].lower(), r["pid"]))
+        print(json.dumps({"available": True, "armed": bool(live), "count": len(live), "tooltip": tip, "chats": rows}))
+        return
+    if not live:
+        print("sudo not armed")
+        sys.exit(1)
+    known = chats()
+    for g in live:
+        name = known[g["pid"]]["display"] if g["pid"] in known else g["name"]
+        print(f"armed  {name}  {left(g)} left  pid {g['pid']}")
+
+
+def run(args):
+    if not args:
+        sys.exit("usage: chat-sudo run <command...>")
+    os.execvp("sudo", ["sudo", "-n", HELPER, "run"] + args)
+
+
+def main():
+    argv = sys.argv[1:]
+    if os.path.basename(sys.argv[0]) == "csudo":
+        run(argv)
+    cmd, args = (argv[0] if argv else "status"), argv[1:]
+    if cmd == "arm":
+        arm(args)
+    elif cmd == "disarm":
+        disarm(args)
+    elif cmd == "status":
+        status(args)
+    elif cmd == "run":
+        run(args)
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if cmd in ("-h", "--help", "help") else 2)
+
+
+if __name__ == "__main__":
+    main()
