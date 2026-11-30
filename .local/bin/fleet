@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# fleet: Claude chats run by a pilot chat, kept out of the herdr you look at.
+#
+# They live in a second herdr session ("fleet") with its own headless server,
+# so the default session's Spaces and Agents lists never show them. Each chat
+# is a real interactive Claude Code in its own tab, named so the pilot can
+# address it. A fleet is everything one pilot chat runs: one workspace per
+# pilot, labelled with the fleet's name. Chat names are unique across fleets.
+#
+#   fleet spawn <name> [--cwd DIR] [--model M] [-- claude args...]   into the calling pilot's fleet; model: opus
+#   fleet name [<fleet>]                           show or rename the calling pilot's fleet
+#   fleet ask <name> <prompt> [timeout-seconds]    send, wait for the turn to settle, print the screen
+#   fleet send <name> <prompt>                     send without waiting
+#   fleet wait <name> [timeout-seconds]
+#   fleet read <name> [lines]
+#   fleet keys <name> <key...>                     e.g. esc, enter, ctrl+c
+#   fleet list                                     chats grouped by fleet
+#   fleet status [--json]                          fleets + independent chats; never starts the server
+#   fleet move <name>                              move a live chat into the calling pilot's fleet (no interruption)
+#   fleet stop <name>                              quit the chat and close its tab
+#   fleet disband <fleet>                          stop every chat in a fleet and remove its workspace
+#   fleet attach                                   look at them: opens the fleet session's own UI
+#   fleet down                                     stop every chat and the fleet server
+#   fleet herdr <args...>                          any herdr command against the fleet session
+#
+# Outside any Claude chat the calling pilot's fleet is "misc".
+# FLEET_SESSION picks another herdr session (default: fleet), for tests.
+# FLEET_STATUS_FAKE=<file> makes `status --json` print that file instead.
+
+set -euo pipefail
+
+SESSION=${FLEET_SESSION:-fleet}
+DEFAULT_FLEET=misc
+# One fleet per pilot: Claude session id -> fleet name.
+PILOTS="${XDG_STATE_HOME:-$HOME/.local/state}/fleet/pilots.tsv"
+UNIT=herdr-$SESSION
+SOCK="$HOME/.config/herdr/sessions/$SESSION/herdr.sock"
+
+h() { command herdr --session "$SESSION" "$@"; }
+
+up() {
+    h workspace list >/dev/null 2>&1 && return 0
+    systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
+    systemd-run --user --quiet --unit="$UNIT" --collect /usr/bin/herdr --session "$SESSION" server
+    for _ in {1..40}; do
+        h workspace list >/dev/null 2>&1 && return 0
+        sleep 0.25
+    done
+    echo "fleet: server did not start (journalctl --user -u $UNIT)" >&2
+    exit 1
+}
+
+# Session id of the Claude chat this command was run from, or nothing.
+pilot_session() {
+    local pid=$PPID hops=0
+    while (( pid > 1 && hops < 64 )); do
+        if [[ -r $HOME/.claude/sessions/$pid.json ]]; then
+            jq -r '.sessionId // empty' "$HOME/.claude/sessions/$pid.json"
+            return
+        fi
+        pid=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f2) || return 0
+        [[ -n $pid ]] || return 0
+        hops=$((hops + 1))
+    done
+}
+
+# Fleet name on record for pilot session $1, or nothing. Read-only.
+pilot_lookup() { awk -F'\t' -v s="$1" '$1==s {f=$2} END {print f}' "$PILOTS" 2>/dev/null || true; }
+
+# Session ids of the Claude chats running now (pid alive, same start time).
+live_sessions() {
+    local f pid stat rest start
+    local -a fields
+    shopt -s nullglob
+    for f in "$HOME"/.claude/sessions/*.json; do
+        pid=${f##*/}; pid=${pid%.json}
+        [[ $pid =~ ^[0-9]+$ ]] || continue
+        { stat=$(<"/proc/$pid/stat"); } 2>/dev/null || continue
+        rest=${stat##*) }
+        read -r -a fields <<<"$rest"
+        start=${fields[19]:-}
+        jq -r --arg s "$start" 'select((.procStart // $s) == $s) | .sessionId // empty' "$f" 2>/dev/null || true
+    done
+}
+
+# Record fleet $2 for pilot session $1 and rewrite $PILOTS atomically: one
+# line per pilot, keeping only pilots that are running or whose fleet still
+# has a workspace.
+pilot_record() {
+    local sid=$1 name=$2 dir tmp live labels=
+    dir=$(dirname "$PILOTS")
+    mkdir -p "$dir"
+    live=$(live_sessions)
+    labels=$(h workspace list 2>/dev/null | jq -r '.result.workspaces[].label') || labels=
+    tmp=$(mktemp "$dir/.pilots.XXXXXX")
+    {
+        [[ -r $PILOTS ]] && awk -F'\t' -v s="$sid" '$1!="" && $1!=s {last[$1]=$2} END {for (k in last) print k "\t" last[k]}' "$PILOTS" \
+            | awk -F'\t' -v live="$live" -v labels="$labels" '
+                BEGIN { n = split(live, a, "\n"); for (i = 1; i <= n; i++) L[a[i]] = 1
+                        n = split(labels, b, "\n"); for (i = 1; i <= n; i++) W[b[i]] = 1 }
+                ($1 in L) || ($2 in W)'
+        printf '%s\t%s\n' "$sid" "$name"
+    } | sort >"$tmp"
+    mv "$tmp" "$PILOTS"
+}
+
+# The calling pilot's fleet: the name on record for its session, or a new
+# pilot-<id> entry. Outside any chat it is the shared default.
+pilot_fleet() {
+    local sid f
+    sid=$(pilot_session)
+    [[ -n $sid ]] || { echo "$DEFAULT_FLEET"; return; }
+    f=$(pilot_lookup "$sid")
+    if [[ -z $f ]]; then
+        f="pilot-${sid:0:8}"
+        pilot_record "$sid" "$f"
+    fi
+    echo "$f"
+}
+
+# Show the calling pilot's fleet name (without recording anything), or change
+# it, renaming its workspace. Fleet names belong to one pilot each.
+name_fleet() {
+    local sid old new=${1:-} ws owner
+    sid=$(pilot_session)
+    if [[ -z $new ]]; then
+        if [[ -z $sid ]]; then echo "$DEFAULT_FLEET"
+        else old=$(pilot_lookup "$sid"); echo "${old:-pilot-${sid:0:8}}"; fi
+        return
+    fi
+    valid_fleet "$new"
+    [[ -n $sid ]] || { echo "fleet: not inside a chat" >&2; exit 1; }
+    old=$(pilot_lookup "$sid"); old=${old:-pilot-${sid:0:8}}
+    [[ $new != "$old" ]] || { echo "fleet is already called $new"; return; }
+    [[ $new != "$DEFAULT_FLEET" ]] || { echo "fleet: $DEFAULT_FLEET is the shared fleet for chats spawned outside a pilot" >&2; exit 1; }
+    owner=$(awk -F'\t' -v n="$new" -v s="$sid" '$2==n && $1!=s {print $1; exit}' "$PILOTS" 2>/dev/null || true)
+    [[ -z $owner ]] || { echo "fleet: $new belongs to another pilot (${owner:0:8})" >&2; exit 1; }
+    if h workspace list >/dev/null 2>&1; then
+        [[ -z $(fleet_ws "$new") ]] || { echo "fleet: a fleet named $new already exists" >&2; exit 1; }
+        ws=$(fleet_ws "$old")
+        [[ -z $ws ]] || h workspace rename "$ws" "$new" >/dev/null
+    fi
+    pilot_record "$sid" "$new"
+    echo "fleet $old is now $new"
+}
+
+# Print herdr's JSON reply $1-style: "fleet: code: message" on error, else
+# the jq expression $1 applied to the result.
+say() { jq -r "if .error then \"fleet: \\(.error.code): \\(.error.message)\" else $1 end"; }
+
+# Seconds argument $1 (default $2) in milliseconds.
+ms() {
+    local v=${1:-$2}
+    [[ $v =~ ^[0-9]+$ ]] || { echo "fleet: timeout must be whole seconds, got '$v'" >&2; exit 2; }
+    echo $(( v * 1000 ))
+}
+
+valid_fleet() {
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$ ]] || { echo "fleet: bad fleet name '$1' (letters, digits, . _ -)" >&2; exit 2; }
+}
+
+# Workspace id of fleet $1, or nothing.
+fleet_ws() { h workspace list | jq -r --arg f "$1" '[.result.workspaces[] | select(.label==$f)][0].workspace_id // empty'; }
+
+# Workspace id of fleet $1, created (starting in dir $2) when missing.
+fleet_ws_create() {
+    local id
+    id=$(fleet_ws "$1")
+    [[ -n $id ]] || id=$(h workspace create --cwd "${2:-$HOME}" --label "$1" --no-focus | jq -r '.result.workspace.workspace_id')
+    echo "$id"
+}
+
+agent_pane() { { h agent get "$1" 2>/dev/null || true; } | jq -r '.result.agent.pane_id // empty'; }
+
+spawn() {
+    local name=${1:?name} cwd=$PWD model=opus fleet
+    shift
+    local -a extra=()
+    while (($#)); do
+        case $1 in
+            --cwd) cwd=$(realpath -e -- "$2" 2>/dev/null) || { echo "fleet spawn: no directory $2" >&2; exit 2; }; shift 2 ;;
+            --model) model=$2; shift 2 ;;
+            --fleet) echo "fleet spawn: --fleet is gone; chats join the calling pilot's fleet (rename it with: fleet name <fleet>)" >&2; exit 2 ;;
+            --) shift; extra=("$@"); break ;;
+            *) echo "fleet spawn: unknown option $1" >&2; exit 2 ;;
+        esac
+    done
+    [[ -d $cwd ]] || { echo "fleet spawn: no directory $cwd" >&2; exit 2; }
+    up
+    fleet=$(pilot_fleet)
+    [[ -z $(agent_pane "$name") ]] || { echo "fleet: $name is already running" >&2; exit 1; }
+    local ws placeholder tab pane
+    ws=$(fleet_ws_create "$fleet" "$cwd")
+    # A new workspace comes with one empty shell tab; use it for the first chat.
+    placeholder=$(h tab list --workspace "$ws" | jq -r '.result.tabs[] | select(.agent_status=="unknown" and .pane_count==1 and (.label|test("^[0-9]+$"))) | .tab_id' | head -1)
+    if [[ -n $placeholder ]]; then
+        tab=$placeholder
+        h tab rename "$tab" "$name" >/dev/null
+        h pane list | jq -e --arg t "$tab" --arg c "$cwd" '.result.panes[] | select(.tab_id==$t) | .cwd==$c' >/dev/null \
+            || { h tab close "$tab" >/dev/null 2>&1 || true; tab=; }
+    fi
+    # Closing the placeholder may have closed the whole workspace.
+    if [[ -z ${tab:-} ]]; then
+        h workspace get "$ws" >/dev/null 2>&1 || ws=$(fleet_ws_create "$fleet" "$cwd")
+        tab=$(h tab create --workspace "$ws" --cwd "$cwd" --label "$name" --no-focus | jq -r '.result.tab.tab_id')
+    fi
+    pane=$(h pane list | jq -r --arg t "$tab" '.result.panes[] | select(.tab_id==$t) | .pane_id' | head -1)
+    sleep 1
+    h agent start "$name" --kind claude --pane "$pane" --timeout 60000 -- --model "$model" "${extra[@]}" 2>&1 \
+        | jq -r --arg f "$fleet" 'if .error then "fleet: \(.error.code): \(.error.message)" else "started \(.result.agent.name // "agent") in \(.result.agent.pane_id // "pane") (fleet \($f))" end'
+}
+
+# Move live chat $1 into the calling pilot's fleet as its own tab; the
+# process keeps running. A second argument must name that same fleet.
+move() {
+    local name=${1:?name} fleet pane ws
+    up
+    fleet=$(pilot_fleet)
+    [[ -z ${2:-} || $2 == "$fleet" ]] || { echo "fleet move: chats move only into your own fleet ($fleet)" >&2; exit 2; }
+    pane=$(agent_pane "$name")
+    [[ -n $pane ]] || { echo "fleet: no chat named $name" >&2; exit 1; }
+    ws=$(fleet_ws "$fleet")
+    [[ ${pane%%:*} != "$ws" ]] || { echo "$name is already in $fleet"; return 0; }
+    if [[ -z $ws ]]; then
+        h pane move "$pane" --new-workspace --label "$fleet" --tab-label "$name" --no-focus 2>&1
+    else
+        h pane move "$pane" --new-tab --workspace "$ws" --label "$name" --no-focus 2>&1
+    fi | say "\"moved $name to $fleet (\\(.result.move_result.pane.pane_id // \"?\"))\""
+}
+
+disband() {
+    local fleet=${1:?fleet} ws
+    up
+    ws=$(fleet_ws "$fleet")
+    [[ -n $ws ]] || { echo "fleet: no fleet named $fleet" >&2; exit 1; }
+    local -a names
+    mapfile -t names < <(h agent list | jq -r --arg w "$ws" '.result.agents[] | select(.workspace_id==$w) | .name // .pane_id')
+    h workspace close "$ws" 2>&1 | jq -r --arg f "$fleet" --arg n "${names[*]:-}" \
+        'if .error then "fleet: \(.error.code): \(.error.message)" else "disbanded \($f)" + (if $n=="" then "" else " (stopped \($n))" end) end'
+}
+
+list() {
+    local ws ag
+    ws=$(h workspace list 2>/dev/null) || { echo "fleet is down"; exit 0; }
+    ag=$(h agent list)
+    [[ $(jq '.result.agents | length' <<<"$ag") != 0 ]] || { echo "no chats"; return 0; }
+    jq -rn --argjson ws "$ws" --argjson ag "$ag" '
+        $ws.result.workspaces[] as $w
+        | [$ag.result.agents[] | select(.workspace_id==$w.workspace_id)] as $a
+        | select($a|length>0)
+        | "[\($w.label)]",
+          ($a[] | "  \(.name // "-")\t\(.agent_status)\t\(.pane_id)\t\(.cwd // "")")
+    ' | column -t -s $'\t' -o '  ' | sed 's/ *$//'
+}
+
+# One-line JSON per the contract in ~/.cache/fleet/fleet-contract.md.
+status_json() {
+    if [[ -n ${FLEET_STATUS_FAKE:-} ]]; then
+        cat -- "$FLEET_STATUS_FAKE"
+        return 0
+    fi
+    local ws='{}' ag='{}' f pid start stat rest
+    local -a fields
+    if [[ -S $SOCK ]] && ws=$(h workspace list 2>/dev/null); then
+        ag=$(h agent list 2>/dev/null) || ag='{}'
+    else
+        ws='{}'
+    fi
+    # Live Claude Code session files: pid alive with the same start time, and
+    # not running inside this fleet session.
+    local starts='' sfiles=()
+    shopt -s nullglob
+    for f in "$HOME"/.claude/sessions/*.json; do
+        pid=${f##*/}; pid=${pid%.json}
+        [[ $pid =~ ^[0-9]+$ ]] || continue
+        { stat=$(<"/proc/$pid/stat"); } 2>/dev/null || continue
+        rest=${stat##*) }
+        read -r -a fields <<<"$rest"
+        start=${fields[19]:-}
+        grep -qz "^HERDR_SESSION=$SESSION\$" "/proc/$pid/environ" 2>/dev/null && continue
+        sfiles+=("$f")
+        starts+=" $pid:$start"
+    done
+    local files='[]'
+    if ((${#sfiles[@]})); then
+        files=$(jq -cn --arg st "$starts" '
+            ($st | split(" ") | map(select(length>0) | split(":") | {key: .[0], value: .[1]}) | from_entries) as $m
+            | [inputs | select(.pid != null and ((.procStart // $m[.pid|tostring]) == $m[.pid|tostring]))]' "${sfiles[@]}" 2>/dev/null) || files='[]'
+    fi
+    # Pilot chats (on record in $PILOTS) run fleets; they are not independent.
+    local pilots='[]'
+    [[ -r $PILOTS ]] && pilots=$(cut -f1 "$PILOTS" | jq -Rnc '[inputs | select(length>0)] | unique')
+    jq -cn --argjson ws "$ws" --argjson ag "$ag" --argjson sf "$files" --argjson pilots "$pilots" '
+        def plural($n; $w): "\($n) \($w)\(if $n==1 then "" else "s" end)";
+        ($ag.result.agents // []) as $agents
+        | ([$agents[] | .agent_session.value // empty]) as $piloted_ids
+        | [ ($ws.result.workspaces // [])[] as $w
+            | {name: $w.label,
+               chats: [$agents[] | select(.workspace_id==$w.workspace_id)
+                       | {name: (.name // .pane_id), status: (.agent_status // "unknown"), cwd: (.cwd // "")}]}
+            | select(.chats|length>0) ] as $fleets
+        | [ $sf[] | select(.sessionId as $s | any(($piloted_ids + $pilots)[]; . == $s) | not)
+            | {name: (.name // "pid \(.pid)"), status: (.status // "unknown"), cwd: (.cwd // ""), pid: .pid} ]
+          | sort_by(.pid) as $ind
+        | {fleet_count: ($fleets|length),
+           piloted: ([$fleets[].chats[]]|length),
+           pilots: ([ $sf[] | select(.sessionId as $s | any($pilots[]; . == $s)) ] | length),
+           independent: ($ind|length),
+           fleets: $fleets,
+           independent_chats: $ind,
+           tooltip: ([ $fleets[]
+                       | . as $f
+                       | [ ("working","blocked","idle","done","unknown") as $s
+                           | ([$f.chats[] | select(.status==$s)]|length) as $n
+                           | select($n>0) | "\($n) \($s)" ] as $parts
+                       | "\($f.name): \(plural($f.chats|length; "chat")) (\($parts|join(", ")))" ]
+                     + (if ($ind|length) > 0 then [ plural($ind|length; "independent chat") ] else [] end)) | join("\n")}'
+}
+
+status_human() {
+    local j
+    j=$(status_json)
+    jq -r '
+        (if .fleet_count==0 then "no fleets" else
+          (.fleets[] | "[\(.name)]", (.chats[] | "  \(.name)\t\(.status)\t\(.cwd)")) end),
+        "",
+        "[independent: \(.independent)]",
+        (.independent_chats[] | "  \(.name)\t\(.status)\t\(.cwd)\tpid \(.pid)")
+    ' <<<"$j" | column -L -t -s $'\t' -o '  ' | sed 's/ *$//'
+}
+
+case "${1:-}" in
+    spawn) shift; spawn "$@" ;;
+    ask)
+        up
+        t=$(ms "${4:-}" 600)
+        h agent prompt "${2:?name}" "${3:?prompt}" --wait --timeout "$t" 2>&1 \
+            | say '"state: \(.result.agent.agent_status // .result.status // "settled")"'
+        h agent read "$2" --source visible --lines 200 | sed "/^[[:space:]]*$/d"
+        ;;
+    send) up; h agent prompt "${2:?name}" "${3:?prompt}" 2>&1 | say '"sent"' ;;
+    wait) t=$(ms "${3:-}" 600); up; h agent wait "${2:?name}" --timeout "$t" 2>&1 | say '.result | tojson' ;;
+    read) up; h agent read "${2:?name}" --source visible --lines "${3:-200}" | sed "/^[[:space:]]*$/d" ;;
+    keys) up; name=${2:?name}; shift 2; h agent send-keys "$name" "$@" 2>&1 | say '"sent"' ;;
+    list) list ;;
+    name) shift; name_fleet "$@" ;;
+    status)
+        case "${2:-}" in
+            --json) status_json ;;
+            "") status_human ;;
+            *) echo "fleet status: unknown option $2" >&2; exit 2 ;;
+        esac
+        ;;
+    move) shift; move "$@" ;;
+    stop)
+        up
+        pane=$(agent_pane "${2:?name}")
+        [[ -n $pane ]] || { echo "fleet: no chat named $2" >&2; exit 1; }
+        tab=$(h pane get "$pane" | jq -r '.result.pane.tab_id')
+        h tab close "$tab" 2>&1 | say '"stopped"'
+        ;;
+    disband) shift; disband "$@" ;;
+    attach) up; exec herdr session attach "$SESSION" ;;
+    down) h server stop >/dev/null 2>&1 || true; echo "fleet stopped" ;;
+    herdr) shift; up; h "$@" ;;
+    *) awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"; exit 2 ;;
+esac
