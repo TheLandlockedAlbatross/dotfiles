@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.fleet",
+  "name": "Fleet",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "Fleets of piloted Claude Code chats: a ship with the fleet count (or the piloted-chat count); piloted and independent chats in the tooltip; click opens the hidden fleet session",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml"
+  },
+  "barWidget": {
+    "displayName": "Fleet",
+    "description": "Counts from `fleet status --json`",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  }
+}
