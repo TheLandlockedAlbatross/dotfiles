@@ -1,0 +1,642 @@
+#!/usr/bin/python3 -I
+"""chat-sudo root helper: root for one Claude Code chat at a time, as a unit
+that exists completely or not at all.
+
+Installed root-owned at /usr/local/libexec/chat-sudo by install.sh.
+
+  arm <pid> <minutes> [name]   needs a real sudo/pkexec authentication;
+                               minutes 0 = until the chat exits
+  run <command...>             NOPASSWD in sudoers; refused unless the caller
+                               descends from an armed chat process
+  disarm [pid]                 NOPASSWD; ends one grant or all of the caller's,
+                               returning once every process it started is gone
+  watch / unpublish            internal: the grant's systemd unit runs these
+
+The boundary this keeps: with no grant, nothing running as the user gets root
+from this helper without the password, and ending a grant puts things back
+exactly there.
+
+A grant is two things, both root-owned:
+  * chatsudo-<pid>.service, a transient unit in chatsudo.slice whose main
+    process (`watch`) holds a pidfd on the chat process and knows the expiry.
+    The unit has a delegated cgroup: the watcher sits in its watch/ leaf, and
+    every command `run` starts goes into its run/ leaf.
+  * /run/chat-sudo/<pid>.json, published only after the unit is up, naming the
+    chat process (pid + kernel start time, so a reused pid never matches), the
+    user, the expiry and the unit.
+`run` honours a grant only when the file is there and the unit is active.
+Fail closed: if the watcher dies, the unit stops, and with it the grant.
+
+Every way a grant ends is the unit stopping: `disarm` stops it; the watcher
+exits when the chat exits or the time is up; a crash or reboot stops it too.
+Stopping runs ExecStop=`unpublish`, which takes /run/chat-sudo/lock
+exclusively and removes the file, and only then does systemd SIGKILL every
+process in the unit's cgroup (KillMode=control-group). `run` holds the same
+lock, shared, from its check until it has moved itself into run/, and only
+then releases it and execs the command. So a run either got into the cgroup
+before the file went (and is killed with it) or finds no grant: none can start
+a process after the kill. disarm waits for the stop to finish.
+
+arm only accepts a Claude Code chat: /proc/<pid>/exe must be a binary named
+claude, and the caller's ~/.claude/sessions/<pid>.json must name that pid with
+a procStart equal to the process's start time. So systemd --user, the herdr
+server, shells and reused pids are refused, whatever the dialog said.
+
+What this protects against, and what it does not: while no chat is armed,
+nothing running as the user gets root through this helper without the
+password. While a chat is armed, anything running as the user can get root
+through it (edit a file the armed chat executes, type into it through herdr),
+and a root process started under the grant can move itself out of the grant's
+cgroup and outlive it. Both are accepted: arming is the decision to allow
+that, until the grant ends. "Nothing survives" means processes: root work
+handed to another daemon (systemctl start, systemd-run, a D-Bus-activated
+service) and any state a command changed outlive the grant by design.
+
+The helper ignores SIGTSTP/SIGTTIN/SIGTTOU (sudo relays them from the user),
+so nobody can freeze it while it holds the lock; run restores them for the
+command it execs. arm, run and disarm give up with an error if the lock is
+held for more than LOCK_DEADLINE seconds; unpublish waits as long as it takes,
+because its place in the order is the point. Anything running as the user can also raise the
+arm dialog: before approving it, check that the pid and name in the dialog
+are the chat you meant.
+"""
+import fcntl
+import json
+import os
+import pwd
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import syslog
+import time
+
+STATE = "/run/chat-sudo"
+LOCK = os.path.join(STATE, "lock")
+SELF = "/usr/local/libexec/chat-sudo"
+SYSTEMCTL = ["/usr/bin/systemctl"]
+SYSTEMD_RUN = ["/usr/bin/systemd-run"]
+CGROOT = "/sys/fs/cgroup"
+REQUIRE_ROOT = True
+SLICE = "chatsudo.slice"
+MAX_MINUTES = 24 * 60
+SESSION_MAX_BYTES = 64 * 1024
+GRANT_MAX_BYTES = 4096
+# A watcher whose grant file never appears (the arm died between starting the
+# unit and publishing it) or disappears gives up after this many seconds.
+UNPUBLISHED_GRACE = 30
+# arm, run and disarm wait at most this long for the lock.
+LOCK_DEADLINE = 10
+# The watcher re-reads its grant at least this often. poll() runs on the
+# monotonic clock, which stops during suspend, so expiry after a resume is
+# noticed within this many seconds.
+WATCH_TICK = 5.0
+TTY_SIGNALS = (signal.SIGTSTP, signal.SIGTTIN, signal.SIGTTOU)
+
+
+def die(msg, code=1):
+    print(f"chat-sudo: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def log(level, msg):
+    syslog.syslog(syslog.LOG_AUTHPRIV | level, msg)
+
+
+def proc(pid):
+    """(ppid, starttime, uid) of a live process, or None."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            # comm can hold spaces and parens; the fields after the last ')' are fixed.
+            rest = f.read().rsplit(")", 1)[1].split()
+        return int(rest[1]), rest[19], os.stat(f"/proc/{pid}").st_uid
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def caller_uid():
+    for var in ("SUDO_UID", "PKEXEC_UID"):
+        if os.environ.get(var, "").isdigit():
+            return int(os.environ[var])
+    return os.getuid()
+
+
+def claude_exe(pid):
+    """The pid's executable path when it is a binary named claude, else None.
+    An updated install leaves running chats on a deleted binary, which the
+    kernel reports with a " (deleted)" suffix."""
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    base = os.path.basename(exe.removesuffix(" (deleted)"))
+    return exe if base == "claude" else None
+
+
+def session_start(uid, pid):
+    """procStart from <home>/.claude/sessions/<pid>.json of user uid, read the
+    careful way: the file and the two directories above it are opened without
+    following symlinks, it must be a regular file owned by uid and at most
+    SESSION_MAX_BYTES, and it must be a JSON object naming this pid. Returns
+    the procStart string, or None."""
+    fds = []
+    try:
+        home = pwd.getpwuid(uid).pw_dir
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fds.append(os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
+        for part in (".claude", "sessions"):
+            fds.append(os.open(part, flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+        fd = os.open(f"{pid}.json", flags | os.O_NONBLOCK, dir_fd=fds[-1])
+        fds.append(fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > SESSION_MAX_BYTES:
+            return None
+        data = os.read(fd, SESSION_MAX_BYTES + 1)
+        if len(data) > SESSION_MAX_BYTES:
+            return None
+        rec = json.loads(data.decode("utf-8"))
+    except (OSError, KeyError, ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
+    if not isinstance(rec, dict) or rec.get("pid") != pid:
+        return None
+    start = rec.get("procStart")
+    if isinstance(start, int) and not isinstance(start, bool):
+        start = str(start)
+    return start if isinstance(start, str) and start.isdigit() else None
+
+
+# ---- grant state ---------------------------------------------------------
+
+def unit_of(pid):
+    return f"chatsudo-{pid}.service"
+
+
+def grant_path(pid):
+    return os.path.join(STATE, f"{pid}.json")
+
+
+def ensure_state():
+    os.makedirs(STATE, mode=0o755, exist_ok=True)
+    st = os.lstat(STATE)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        die(f"{STATE} is not a directory owned by this user")
+    os.chmod(STATE, 0o755)
+
+
+class LockTimeout(Exception):
+    pass
+
+
+class Lock:
+    """flock on /run/chat-sudo/lock: shared for run, exclusive for publishing
+    and unpublishing. The fd is close-on-exec, so an exec'd command never
+    inherits it. With a deadline, a holder that does not let go within that
+    many seconds raises LockTimeout instead of hanging the caller."""
+
+    def __init__(self, exclusive, deadline=None):
+        ensure_state()
+        self.fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if deadline is None:
+            fcntl.flock(self.fd, mode)
+            return
+        end = time.monotonic() + deadline
+        while True:
+            try:
+                fcntl.flock(self.fd, mode | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    self.release()
+                    raise LockTimeout()
+                time.sleep(0.02)
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def read_grant(pid):
+    """The published grant for pid, or None. Only root can write STATE, but
+    the reader still refuses anything odd."""
+    try:
+        fd = os.open(grant_path(pid), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > GRANT_MAX_BYTES:
+            return None
+        g = json.loads(os.read(fd, GRANT_MAX_BYTES + 1).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    try:
+        ok = (isinstance(g, dict) and g["pid"] == pid and isinstance(g["start"], str)
+              and isinstance(g["uid"], int) and isinstance(g["expires"], int)
+              and g["unit"] == unit_of(pid))
+    except KeyError:
+        ok = False
+    return g if ok else None
+
+
+def write_grant(g):
+    tmp = os.path.join(STATE, f".{g['pid']}.tmp")
+    with open(tmp, "w") as f:
+        json.dump(g, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.rename(tmp, grant_path(g["pid"]))
+
+
+def unit_show(unit):
+    """{ActiveState, SubState, MainPID, ControlGroup} of a unit ({} if unknown)."""
+    r = subprocess.run(SYSTEMCTL + ["show", "--property=ActiveState,SubState,MainPID,ControlGroup", "--", unit],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    out = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.partition("=")
+        out[k] = v
+    return out
+
+
+def process_alive(pid):
+    """True for a live process; False when gone or a zombie not yet reaped."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except (OSError, IndexError):
+        return False
+
+
+def unit_running(info):
+    """The unit is up and its watcher is still alive. systemd's state can lag
+    a watcher that has just exited, so the process itself is checked too."""
+    return info.get("ActiveState") == "active" and info.get("SubState") == "running" \
+        and info.get("MainPID", "0").isdigit() and int(info["MainPID"]) > 0 \
+        and process_alive(int(info["MainPID"])) \
+        and info.get("ControlGroup", "").startswith("/")
+
+
+def live_grant(pid, uid=None):
+    """(grant, unit info) when pid holds a complete, current grant: the file,
+    the same process, not expired, and its unit running. Else None."""
+    g = read_grant(pid)
+    if g is None:
+        return None
+    info = proc(pid)
+    if info is None or info[1] != g["start"] or info[2] != g["uid"]:
+        return None
+    if uid is not None and g["uid"] != uid:
+        return None
+    if g["expires"] and g["expires"] <= time.time():
+        return None
+    u = unit_show(g["unit"])
+    return (g, u) if unit_running(u) else None
+
+
+def grant_pids():
+    try:
+        names = os.listdir(STATE)
+    except OSError:
+        return []
+    return [int(n[:-5]) for n in names if n.endswith(".json") and n[:-5].isdigit()]
+
+
+# ---- verbs ---------------------------------------------------------------
+
+def arm(args):
+    if len(args) < 2 or not args[0].isdigit() or not args[1].isdigit():
+        die("usage: arm <pid> <minutes> [name]", 2)
+    pid, minutes = int(args[0]), int(args[1])
+    if minutes > MAX_MINUTES:
+        die(f"at most {MAX_MINUTES} minutes")
+    info = proc(pid)
+    uid = caller_uid()
+    if info is None:
+        die(f"no process {pid}")
+    if info[2] != uid or uid == 0:
+        die(f"process {pid} does not belong to the calling user")
+    exe = claude_exe(pid)
+    if exe is None:
+        die(f"process {pid} is not a Claude Code chat")
+    if session_start(uid, pid) != info[1]:
+        die(f"process {pid} has no matching Claude Code session file")
+    name = "".join(c for c in " ".join(args[2:]) if c.isprintable())[:60] or f"pid {pid}"
+    now = int(time.time())
+    expires = now + minutes * 60 if minutes else 0
+    until = f"for {minutes} min" if minutes else "until the chat exits"
+    unit = unit_of(pid)
+    grant = {"pid": pid, "start": info[1], "uid": uid, "name": name, "armed_at": now,
+             "expires": expires, "unit": unit}
+
+    # Re-arm: the same chat already holds a live grant. Only its expiry and
+    # name change; the watcher is woken to pick up the new expiry. A watcher
+    # that is ending the grant holds the lock until it exits, so a re-arm
+    # either lands before that (and the watcher keeps going) or finds the
+    # grant gone and makes a new one.
+    try:
+        relock = Lock(exclusive=True, deadline=LOCK_DEADLINE)
+    except LockTimeout:
+        die("the chat-sudo lock is stuck; nothing armed")
+    with relock:
+        cur = live_grant(pid, uid)
+        if cur is not None and cur[0]["start"] == info[1]:
+            grant["armed_at"] = cur[0]["armed_at"]
+            grant["cgroup"] = cur[0]["cgroup"]
+            write_grant(grant)
+            try:
+                os.kill(int(cur[1]["MainPID"]), signal.SIGHUP)
+            except OSError:
+                pass
+            log(syslog.LOG_NOTICE, f"re-armed pid {pid} ({name}, {exe}) {until} by uid {uid}")
+            print(f"sudo re-armed for {name} (pid {pid}) {until}")
+            return
+
+    # New grant: clear whatever is left of an old unit, start the watcher
+    # (systemd-run returns once it reports ready), then publish.
+    if unit_show(unit).get("ActiveState", "inactive") not in ("inactive", ""):
+        subprocess.run(SYSTEMCTL + ["stop", "--", unit], stderr=subprocess.DEVNULL)
+    subprocess.run(SYSTEMCTL + ["reset-failed", "--", unit], stderr=subprocess.DEVNULL)
+    props = ["Type=notify", "NotifyAccess=main", "Delegate=yes", "KillMode=control-group",
+             "KillSignal=SIGKILL", "SendSIGHUP=no", "TimeoutStartSec=20", "TimeoutStopSec=20",
+             f"ExecStop={SELF} unpublish {pid} {info[1]}",
+             f"ExecStopPost={SELF} unpublish {pid} {info[1]}"]
+    cmd = SYSTEMD_RUN + ["--quiet", "--collect", f"--unit={unit}", f"--slice={SLICE}",
+                         f"--description=chat-sudo grant for pid {pid}"]
+    cmd += [f"--property={p}" for p in props] + ["--", SELF, "watch", str(pid), info[1]]
+    if subprocess.run(cmd).returncode != 0:
+        subprocess.run(SYSTEMCTL + ["stop", "--", unit], stderr=subprocess.DEVNULL)
+        die("could not start the grant's watcher unit")
+    started = time.monotonic()
+    try:
+        with Lock(exclusive=True, deadline=LOCK_DEADLINE):
+            # The watcher gives up on an unpublished grant after
+            # UNPUBLISHED_GRACE seconds; stay well inside that.
+            if time.monotonic() - started > UNPUBLISHED_GRACE - LOCK_DEADLINE:
+                raise RuntimeError("took too long to publish")
+            u = unit_show(unit)
+            if not unit_running(u) or proc(pid) is None or proc(pid)[1] != info[1]:
+                raise RuntimeError("watcher or chat gone before publishing")
+            grant["cgroup"] = u["ControlGroup"]
+            write_grant(grant)
+    except (OSError, RuntimeError, LockTimeout) as err:
+        subprocess.run(SYSTEMCTL + ["stop", "--", unit], stderr=subprocess.DEVNULL)
+        die(f"arm failed, nothing armed: {err or 'the chat-sudo lock is stuck'}")
+    log(syslog.LOG_NOTICE, f"armed pid {pid} ({name}, {exe}) {until} by uid {uid}")
+    print(f"sudo armed for {name} (pid {pid}) {until}")
+
+
+def sd_notify(msg):
+    addr = os.environ.get("NOTIFY_SOCKET", "")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as s:
+        s.sendto(msg.encode(), addr)
+
+
+def watch(args):
+    """Main process of chatsudo-<pid>.service. Exits (ending the grant) when
+    the chat exits, the grant expires, or the grant file is gone."""
+    if len(args) != 2 or not args[0].isdigit() or not args[1].isdigit():
+        die("usage: watch <pid> <start>", 2)
+    pid, start = int(args[0]), args[1]
+    info = proc(pid)
+    if info is None or info[1] != start:
+        die(f"pid {pid} is not the process to watch")
+    pfd = os.pidfd_open(pid)
+    # The pid could have been reused between the check and pidfd_open.
+    info = proc(pid)
+    if info is None or info[1] != start:
+        die(f"pid {pid} changed before it could be watched")
+    with open("/proc/self/cgroup") as f:
+        cg = next(line.split("::", 1)[1].strip() for line in f if line.startswith("0::"))
+    base = CGROOT + cg
+    for leaf in ("watch", "run"):
+        os.makedirs(os.path.join(base, leaf), exist_ok=True)
+    with open(os.path.join(base, "watch", "cgroup.procs"), "w") as f:
+        f.write(str(os.getpid()))
+    rd, wr = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(wr)
+    signal.signal(signal.SIGHUP, lambda *_: None)
+    sd_notify("READY=1")
+    poller = select.poll()
+    poller.register(pfd, select.POLLIN)
+    poller.register(rd, select.POLLIN)
+    began = time.monotonic()
+
+    def why_end():
+        g = read_grant(pid)
+        if g is None:
+            return "has no published file" if time.monotonic() - began > UNPUBLISHED_GRACE else None
+        if g["start"] != start:
+            return "was replaced"
+        if g["expires"] and g["expires"] <= time.time():
+            return "expired"
+        return None
+
+    def end(reason):
+        """Unpublish under the exclusive lock and keep holding it until this
+        process exits: an arm or run waiting on the lock then finds the file
+        gone and this watcher dead. Returns False if a re-arm got in first."""
+        try:
+            lock = Lock(exclusive=True, deadline=LOCK_DEADLINE)
+        except LockTimeout:
+            lock = None   # ExecStop unpublishes, waiting as long as it takes
+        if reason != "chat exited" and why_end() is None:
+            if lock:
+                lock.release()
+            return False
+        g = read_grant(pid)
+        if lock and g is not None and g["start"] == start:
+            os.unlink(grant_path(pid))
+        log(syslog.LOG_NOTICE, f"grant for pid {pid} {reason}; ending")
+        watch.lock = lock   # held until exit
+        return True
+
+    while True:
+        reason = why_end()
+        if reason and end(reason):
+            return
+        g = read_grant(pid)
+        if g is None:
+            timeout = 1.0
+        elif g["expires"]:
+            timeout = min(g["expires"] - time.time(), WATCH_TICK)
+        else:
+            timeout = WATCH_TICK
+        for fd, _ in poller.poll(max(0.05, timeout) * 1000):
+            if fd == pfd and end("chat exited"):
+                return
+            try:
+                os.read(rd, 512)
+            except BlockingIOError:
+                pass
+
+
+def unpublish(args):
+    """ExecStop/ExecStopPost of a grant's unit: remove the grant file, under
+    the exclusive lock, before systemd kills the unit's processes."""
+    if len(args) != 2 or not args[0].isdigit():
+        die("usage: unpublish <pid> <start>", 2)
+    pid, start = int(args[0]), args[1]
+    with Lock(exclusive=True):
+        g = read_grant(pid)
+        if g is not None and g["start"] == start:
+            os.unlink(grant_path(pid))
+            log(syslog.LOG_NOTICE, f"ended grant for pid {pid} ({g['name']})")
+        elif g is None:
+            # Malformed (read_grant rejects it): run never honours it either.
+            try:
+                os.unlink(grant_path(pid))
+            except OSError:
+                pass
+
+
+def run(args):
+    if not args:
+        die("usage: run <command...>", 2)
+    uid = caller_uid()
+    try:
+        lock = Lock(exclusive=False, deadline=LOCK_DEADLINE)
+    except LockTimeout:
+        die("the chat-sudo lock is stuck; try again", 77)
+    # Walk up from our parent. A parent always started no later than its
+    # child, so a hop to a later start time means the pid was reused between
+    # reading the child's ppid and reading the parent: stop there.
+    pid, hops, found, child_start = os.getppid(), 0, None, None
+    while pid > 1 and hops < 64:
+        info = proc(pid)
+        if info is None or (child_start is not None and int(info[1]) > child_start):
+            break
+        if os.path.exists(grant_path(pid)):
+            found = live_grant(pid, uid)
+            if found is not None and found[0]["start"] == info[1]:
+                break
+            found = None
+        pid, hops, child_start = info[0], hops + 1, int(info[1])
+    if found is None:
+        lock.release()
+        log(syslog.LOG_WARNING, f"refused uid {uid}: {' '.join(args)[:300]}")
+        die("this chat is not armed for sudo (the user arms it with: chat-sudo arm)", 77)
+    grant, unit = found
+    target = os.path.join(CGROOT + unit["ControlGroup"], "run")
+    try:
+        with open(os.path.join(target, "cgroup.procs"), "w") as f:
+            f.write(str(os.getpid()))
+        with open("/proc/self/cgroup") as f:
+            here = next(line.split("::", 1)[1].strip() for line in f if line.startswith("0::"))
+    except (OSError, StopIteration) as err:
+        lock.release()
+        die(f"could not enter the grant's cgroup: {err}", 77)
+    if CGROOT + here != target:
+        lock.release()
+        die("could not enter the grant's cgroup", 77)
+    # Inside the grant's cgroup now: whatever ends the grant kills this
+    # process and everything it starts, so the lock can go.
+    lock.release()
+    log(syslog.LOG_NOTICE, f"run for {grant['name']} (pid {grant['pid']}): {' '.join(args)[:300]}")
+    for sig in TTY_SIGNALS:
+        signal.signal(sig, signal.SIG_DFL)
+    try:
+        os.execvp(args[0], args)
+    except OSError as err:
+        die(f"{args[0]}: {err.strerror}", 127)
+
+
+def disarm(args):
+    uid = caller_uid()
+    if len(args) > 1 or (args and not args[0].isdigit()):
+        die("usage: disarm [pid]", 2)
+    only = int(args[0]) if args else None
+    targets = []
+    for pid in grant_pids():
+        g = read_grant(pid)
+        if only not in (None, pid):
+            continue
+        if g is None:
+            # From an older helper (no unit) or unreadable: run never honours
+            # it, so just remove it, if it is the caller's (or root asks).
+            try:
+                with open(grant_path(pid)) as f:
+                    owner = json.load(f).get("uid")
+            except (OSError, ValueError, AttributeError):
+                owner = None
+            if uid == 0 or owner == uid:
+                try:
+                    with Lock(exclusive=True, deadline=LOCK_DEADLINE):
+                        os.unlink(grant_path(pid))
+                except (OSError, LockTimeout):
+                    pass
+            continue
+        if uid == 0 or g["uid"] == uid:
+            targets.append(g)
+    n = 0
+    for g in targets:
+        # Blocks until the unit is fully stopped: ExecStop has unpublished the
+        # grant and every process in its cgroup is gone.
+        try:
+            subprocess.run(SYSTEMCTL + ["stop", "--", g["unit"]], stderr=subprocess.DEVNULL, timeout=60)
+        except subprocess.TimeoutExpired:
+            print(f"chat-sudo: pid {g['pid']}: its unit is still stopping after 60 s", file=sys.stderr)
+            continue
+        if unit_show(g["unit"]).get("ActiveState", "inactive") in ("inactive", "failed", ""):
+            # A file whose unit was already gone (so ExecStop never ran) is
+            # removed here; run never honoured it.
+            try:
+                with Lock(exclusive=True, deadline=LOCK_DEADLINE):
+                    left = read_grant(g["pid"])
+                    if left is not None and left["start"] == g["start"]:
+                        os.unlink(grant_path(g["pid"]))
+            except LockTimeout:
+                pass
+            n += 1
+            log(syslog.LOG_NOTICE, f"disarmed pid {g['pid']} ({g['name']})")
+        else:
+            print(f"chat-sudo: pid {g['pid']}: its unit did not stop", file=sys.stderr)
+    print(f"disarmed {n} chat{'s' if n != 1 else ''}")
+    if n != len(targets):
+        sys.exit(1)
+
+
+def main():
+    # sudo relays these from the user's terminal or any process of the user;
+    # a stopped helper would hold the lock indefinitely.
+    for sig in TTY_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    if REQUIRE_ROOT and os.geteuid() != 0:
+        die("must run as root (use the chat-sudo command)")
+    syslog.openlog("chat-sudo")
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    if cmd == "arm":
+        arm(args)
+    elif cmd == "run":
+        run(args)
+    elif cmd == "disarm":
+        disarm(args)
+    elif cmd == "watch" and os.environ.get("INVOCATION_ID") and caller_uid() == os.getuid():
+        watch(args)
+    elif cmd == "unpublish" and os.environ.get("INVOCATION_ID") and caller_uid() == os.getuid():
+        unpublish(args)
+    else:
+        die("usage: chat-sudo arm|run|disarm", 2)
+
+
+if __name__ == "__main__":
+    main()
