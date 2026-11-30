@@ -49,5 +49,10 @@
   // Download"), and pre-fills from it.
   "install.style.font.fontget": {"icon":"","label":"From dafont / 1001fonts / fontmeme","aliases":["fontget","dafont","1001fonts","fontmeme"],"description":"Any dafont.com, 1001fonts.com or fontmeme.com font, installed for this user with the CUSTOM- prefix","action":"omarchy-launch-floating-terminal-with-presentation 'fontget install -i'"},
   "install.style.font.fontget-window": {"icon":"","label":"From the open font-site tab","when":"hyprctl clients -j | grep -qE '\\| dafont\\.com|· 1001 Fonts| Font Download'","action":"omarchy-launch-floating-terminal-with-presentation 'fontget install -i'"},
-  "install.style.font.fontget-preview": {"icon":"󰈔","label":"Preview the open font-site tab","description":"Temp download, type your own text in a browser window, install from there","when":"hyprctl clients -j | grep -qE '\\| dafont\\.com|· 1001 Fonts| Font Download'","action":"omarchy-launch-floating-terminal-with-presentation 'fontget preview'"}
+  "install.style.font.fontget-preview": {"icon":"󰈔","label":"Preview the open font-site tab","description":"Temp download, type your own text in a browser window, install from there","when":"hyprctl clients -j | grep -qE '\\| dafont\\.com|· 1001 Fonts| Font Download'","action":"omarchy-launch-floating-terminal-with-presentation 'fontget preview'"},
+
+  // System > Chat sudo: opens the tla.sudo bar widget's attached panel
+  // (running Claude Code chats, arm/re-arm/disarm; arming asks via polkit).
+  // Shown only where chat-sudo is installed.
+  "system.chat-sudo": {"icon":"\uf023","label":"Chat sudo","aliases":["sudo","chat-sudo","csudo"],"description":"Give a Claude Code chat root for a while, or take it back","when":"command -v chat-sudo","action":"omarchy-shell tla.sudo open"}
 }
