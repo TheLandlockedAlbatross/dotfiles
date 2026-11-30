@@ -84,3 +84,24 @@ function tooltip(id, place) {
     ? "Workspace " + id + " is away from home\nIt belongs on " + owner + " but was moved to this display."
     : "Workspace " + id + " is borrowed\nIts own display (" + owner + ") is disconnected, so it is shown here.\nIt moves back when that display returns."
 }
+
+// Whether a Hyprland raw event should make this bar ask Hyprland for fresh
+// monitor and workspace lists. Quickshell keeps both up to date from events
+// alone, except where an event does not say enough:
+//   monitor*           a display came or went, so workspaces changed monitor
+//   moveworkspacev2    a workspace moved to another monitor
+//   changeworkspaceid  a workspace changed number
+//   configreloaded     monitor and workspace rules may have changed
+//   workspacev2        Quickshell credits every switch to the focused monitor
+//                      and misses the workspace another monitor falls back to.
+//                      Every bar shares the answer, so only the bar on the
+//                      focused monitor asks.
+// Hyprland also sends the v1 forms (moveworkspace, workspace) next to the v2
+// ones; only the v2 forms count, so one change asks once.
+function needsRefresh(eventName, onFocusedMonitor) {
+  var name = String(eventName === undefined || eventName === null ? "" : eventName)
+  if (name.indexOf("monitor") === 0) return true
+  if (name === "moveworkspacev2" || name === "changeworkspaceid" || name === "configreloaded") return true
+  if (name === "workspacev2") return onFocusedMonitor === true
+  return false
+}
