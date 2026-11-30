@@ -19,6 +19,13 @@ echo "hyprctl \$*" >> "$TMP/hyprctl.log"
 echo '[]'
 STUB
 chmod +x "$TMP/bin/hyprctl"
+# notify() goes through swayosd-client: keep the suite's messages off the real
+# screen and keep them for the tests that check what was said.
+cat > "$TMP/bin/swayosd-client" <<STUB
+#!/bin/bash
+echo "\$*" >> "$TMP/osd.log"
+STUB
+chmod +x "$TMP/bin/swayosd-client"
 PATH="$TMP/bin:$PATH"
 
 D3='AOC Q27G3G3R3 QOWP3JA001548'
@@ -414,6 +421,88 @@ PATH="$GUARD_DIR/bin:$PATH" WS_MAP_CONF="$GUARD_DIR/monitors.conf" \
   XDG_STATE_HOME="$CLAIM_STATE" WS_MAP_MONITORS_JSON="$REPLACED" "$MAP" claim >/dev/null 2>&1
 if [[ ! -e $GUARD_DIR/monitors.conf && ! -s $GUARD_DIR/hyprctl.log ]]; then pass=$((pass + 1)); else
   fail=$((fail + 1)); printf 'FAIL %-34s claim wrote through the guard\n' "what-if claim writes nothing"
+fi
+
+# 27. Laptop mode: with a built-in panel connected it owns 1-10 and the
+#     externals take 11-20, 21-30 in the order the slot table remembers them,
+#     whatever decades they own there; never-seen panels go last.
+LAP_STATE="$TMP/laptop"; mkdir -p "$LAP_STATE"
+lap() { XDG_STATE_HOME="$LAP_STATE" WS_MAP_MONITORS_JSON="$1" "$MAP" "${@:2}"; }
+lap "$ALL" plan >/dev/null                           # table: HDMI 0, DP-3 1, DP-1 2, DP-2 3
+table_before=$(grep -F 'AOC' "$LAP_STATE/hypr/workspace-map-slots")
+M_EDP=$(mon eDP-1 'Tianma Microelectronics Ltd. TL134ADXP03' 0 0)
+M_NEW=$(mon DP-7 'Dell U2415 NEWNEW' 0 0)
+LAPTOP=$(layout "$M_NEW $(mon DP-2 "$D2" 2560 0) $M_EDP $(mon DP-3 "$D3" 5120 0)")
+lcheck() {
+  local ws="$1" want="$2" got
+  got=$(lap "$LAPTOP" plan | awk -F', ' -v w="workspace = $ws" '$1 == w {
+        sub(/^monitor:/, "", $2); printf "%s%s", $2, ($3 == "default:true" ? " default" : ""); exit }')
+  if [[ $got == "$want" ]]; then pass=$((pass + 1)); else
+    fail=$((fail + 1)); printf 'FAIL %-34s ws %-2s want %-22s got %s\n' "laptop mode" "$ws" "$want" "${got:-<none>}"
+  fi
+}
+lcheck 1  "eDP-1 default"
+lcheck 10 "eDP-1"
+lcheck 11 "DP-3 default"                             # remembered slot 1
+lcheck 21 "DP-2 default"                             # remembered slot 3
+lcheck 31 "DP-7 default"                             # never seen: last
+if [[ $table_before == "$(grep -F 'AOC' "$LAP_STATE/hypr/workspace-map-slots")" ]]; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL %-34s the remembered pairings changed\n' "laptop mode leaves the table alone"
+fi
+# WS_MAP_COMPACT=false puts the decade scheme back (eDP is a new panel, so it
+# gets no decade of its own while four remembered owners are around).
+got=$(XDG_STATE_HOME="$LAP_STATE" WS_MAP_COMPACT=false WS_MAP_MONITORS_JSON="$LAPTOP" "$MAP" plan \
+  | awk -F', ' '$1 == "workspace = 1" { sub(/^monitor:/, "", $2); print $2; exit }')
+if [[ $got != eDP-1 ]]; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL %-34s want 1-10 off the laptop panel, got %s\n' "WS_MAP_COMPACT=false" "$got"
+fi
+# claim has nothing to do in laptop mode, says so, and leaves the table alone.
+: > "$TMP/osd.log"
+before=$(cat "$LAP_STATE/hypr/workspace-map-slots")
+lap "$LAPTOP" claim >/dev/null 2>&1
+if [[ $before == "$(cat "$LAP_STATE/hypr/workspace-map-slots")" ]] && grep -q 'Laptop mode' "$TMP/osd.log"; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1)); printf 'FAIL %-34s osd: %s\n' "claim in laptop mode" "$(tail -1 "$TMP/osd.log")"
+fi
+
+# 28. home_displays (live apply only, so it runs against a stub compositor): a
+#     display parked on a workspace outside its rules (41, which no key
+#     reaches) is sent to its own first workspace, a display already on one of
+#     its own is left alone, and focus goes back to the display that had it.
+HOME_DIR="$TMP/home"; mkdir -p "$HOME_DIR/bin" "$HOME_DIR/state"
+cat > "$HOME_DIR/bin/hyprctl" <<STUB
+#!/bin/bash
+case "\$1 \${2:-}" in
+  "monitors -j") cat "$HOME_DIR/monitors.json" ;;
+  "workspaces -j") echo '[]' ;;
+  *) echo "hyprctl \$*" >> "$HOME_DIR/hyprctl.log" ;;
+esac
+STUB
+chmod +x "$HOME_DIR/bin/hyprctl"
+live_mon() {  # live_mon <connector> <description> <x> <active ws> <focused>
+  mon "$1" "$2" "$3" 0 | jq -c --argjson a "$4" --argjson f "$5" '. + {activeWorkspace: {id: $a}, focused: $f}'
+}
+layout "$(live_mon eDP-1 'Tianma Microelectronics Ltd. TL134ADXP03' 0 41 false) $(live_mon DP-3 "$D3" 2560 12 true)" \
+  > "$HOME_DIR/monitors.json"
+PATH="$HOME_DIR/bin:$PATH" XDG_STATE_HOME="$HOME_DIR/state" WS_MAP_CONF="$HOME_DIR/monitors.conf" \
+  "$MAP" apply >/dev/null 2>&1
+homing=$(grep -F 'dispatch focusmonitor' "$HOME_DIR/hyprctl.log" | tail -1)
+want='dispatch focusmonitor eDP-1;dispatch workspace 1;dispatch focusmonitor DP-3;'
+if [[ $homing == *"$want"* ]]; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL %-34s want "%s"\n     got "%s"\n' "parked display sent home" "$want" "$homing"
+fi
+if [[ $homing != *"workspace 11"* ]]; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL %-34s moved DP-3 off its own workspace 12\n' "home display left alone"
+fi
+# Nothing parked: no homing batch at all.
+: > "$HOME_DIR/hyprctl.log"
+layout "$(live_mon eDP-1 'Tianma Microelectronics Ltd. TL134ADXP03' 0 3 false) $(live_mon DP-3 "$D3" 2560 12 true)" \
+  > "$HOME_DIR/monitors.json"
+PATH="$HOME_DIR/bin:$PATH" XDG_STATE_HOME="$HOME_DIR/state" WS_MAP_CONF="$HOME_DIR/monitors.conf" \
+  "$MAP" apply >/dev/null 2>&1
+if ! grep -qF 'dispatch focusmonitor' "$HOME_DIR/hyprctl.log"; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL %-34s %s\n' "no homing when all are home" "$(grep -F focusmonitor "$HOME_DIR/hyprctl.log")"
 fi
 
 echo "=== sample: DP-3 and DP-1 unplugged ==="
