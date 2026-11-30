@@ -10,10 +10,15 @@ nf_prune
 count=$(jq length "$NF_STATE_FILE")
 
 if [[ "$count" -eq 0 ]]; then
-  notify-send -a notify-focus -u low "Auto-focus" "No tagged windows"
+  nf_toast 󰄰 "Auto-focus" "No tagged windows"
   exit 0
 fi
 
-body=$(jq -r 'map((if (.tier // 1) == 2 then "󰂚" else "󱐋" end) + " \(.class) — \(.title[0:40])") | join("\n")' "$NF_STATE_FILE")
+# Live titles from Hyprland (the stored one is from when the window was tagged).
+body=$(jq -r --argjson c "$(hyprctl clients -j)" 'map(. as $t
+  | ($c | map(select(.address == $t.address)) | first) as $w
+  | (if (.tier // 1) == 2 then "󰂚" else "󱐋" end)
+    + "  " + ((($w.title // "") | if . != "" then . else ($t.title // $t.class) end) | .[0:48])
+    + "  ·  " + (($w.workspace.id // "?") | tostring)) | join("\n")' "$NF_STATE_FILE")
 
-notify-send -a notify-focus -u normal "Auto-focus — $count tagged" "$body"
+nf_toast 󱐋 "Auto-focus: $count tagged" "$body"

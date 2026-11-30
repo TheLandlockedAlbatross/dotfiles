@@ -16,5 +16,6 @@ tgt=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) |
 [[ -z "$tgt" || "$tgt" == "null" ]] && exit 1
 
 nf_record_prev "$cur" "$tgt"
+rm -f "$(nf_alert_file "$addr")"
 
 hyprctl dispatch focuswindow "address:$addr"
