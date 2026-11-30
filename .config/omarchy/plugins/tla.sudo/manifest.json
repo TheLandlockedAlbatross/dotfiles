@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.sudo",
+  "name": "Chat sudo",
+  "version": "1.2.0",
+  "author": "tla",
+  "description": "Shows whether Claude Code chats hold root: the stock lock when none does, the open lock in red with the armed count beside it when some do, a dimmed lock with ? when the status cannot be read; click opens an attached panel to arm, re-arm or disarm a chat",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml"
+  },
+  "barWidget": {
+    "displayName": "Chat sudo",
+    "description": "Armed chats from ~/.local/bin/chat-sudo; panel to arm or disarm them",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  }
+}
