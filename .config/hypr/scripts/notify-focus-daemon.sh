@@ -18,11 +18,6 @@ flock -n 9 || exit 0
 
 echo $$ > "$NF_DAEMON_PID_FILE"
 
-# Clear tier-2 alert locks left behind by a previous daemon that was killed
-# while an alert was still pending. A surviving lock silently suppresses every
-# future alert for that window. Safe to do here: flock guarantees we are the
-# only daemon, so no live alert can own one of these.
-rm -f /tmp/hypr-notify-focus-alert-* 2>/dev/null
 BUSCTL_PID=""
 # On exit, drop the PID file and kill the busctl monitor child so it can't
 # linger as an orphan (the bug that used to stack dozens of monitors).
@@ -90,21 +85,23 @@ act_on() {
 # originating window. Invoking it moves focus there; the caller then checks
 # where we landed and undoes the jump if it wasn't something the user tagged.
 invoke_default_action() {
-  local id tries=0
+  local tries=0
+  # Wait until the notification is the newest toast the omarchy shell has on
+  # screen (nf_newest_toast_is reads the shell's state for either version),
+  # then fire that toast's default action. Checking the summary first keeps us
+  # from firing some older, unrelated toast when ours has not landed yet or
+  # was silenced by do-not-disturb.
   while ((tries < 20)); do
-    # Match on the summary only: @tsv escapes newlines inside the body, so a
-    # multi-line body would never compare equal to what mako actually holds.
-    # Ghostty's ~1s notification cooldown means a same-summary collision in
-    # this window is not really possible; newest id wins regardless.
-    id=$(makoctl list -j 2>/dev/null | jq -r --arg s "$summary" \
-      '[.[] | select(.summary == $s and (.actions | has("default"))) | .id] | max // empty')
-    [[ -n "$id" ]] && break
+    if nf_newest_toast_is "$summary"; then
+      nf_log "invoking default action on the newest toast (after ${tries} polls)"
+      [[ "$(omarchy-shell -q notifications invokeLast 2>/dev/null)" != "none" ]]
+      return
+    fi
     sleep 0.05
     ((tries++))
   done
-  [[ -z "$id" ]] && { nf_log "no mako notification matched summary=$summary"; return 1; }
-  nf_log "invoking default action on mako id=$id (after ${tries} polls)"
-  makoctl invoke -n "$id" default >/dev/null 2>&1
+  nf_log "no shell toast matched summary=$summary"
+  return 1
 }
 
 # --- main loop ---------------------------------------------------------------
