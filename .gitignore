@@ -190,6 +190,9 @@
 !.config/obs-studio/setup-obs
 !.config/obs-studio/scripts/
 !.config/obs-studio/scripts/fit-canvas.lua
+# GZ302 laptop: source of the suspend/resume hook that Claudius's post-update installs
+!.config/gz302/
+!.config/gz302/gz302-reset.sh
 # chat-sudo: root for one armed Claude Code chat (helper source, installer, core test, CLI)
 !.config/chat-sudo/
 !.config/chat-sudo/chat-sudo-root
