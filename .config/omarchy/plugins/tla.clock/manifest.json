@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.clock",
+  "name": "Clock (seconds)",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "omarchy.clock copy that ticks every second when the format shows seconds",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Clock (seconds)",
+    "description": "Date/time label with a calendar popup",
+    "category": "Time",
+    "allowMultiple": false
+  }
+}
