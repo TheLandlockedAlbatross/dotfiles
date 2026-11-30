@@ -29,6 +29,7 @@ BarWidget {
   IpcHandler {
     target: "tla.vpn"
     function refresh(): void { root.broadcast("refresh") }
+    function togglePanel(): void { if (netPanel.item) netPanel.item.toggle() }
   }
 
   Process {
@@ -83,8 +84,26 @@ BarWidget {
         if (root.bar) root.bar.run("\"$HOME/.config/waybar/network-vpn-incognito.sh\"")
       } else if (mouseButton === Qt.RightButton) {
         if (root.bar) root.bar.run("\"$HOME/.config/waybar/network-vpn-action.sh\" toggle")
-      } else {
-        if (root.bar) root.bar.run("omarchy-shell shell toggle omarchy.network")
+      } else if (netPanel.item) {
+        netPanel.item.toggle()
+      }
+    }
+  }
+
+  // The stock omarchy.network widget is not in the bar (this widget replaces
+  // its icon), so `omarchy-shell shell toggle omarchy.network` has no widget
+  // to summon. Host the stock panel here instead: its popup anchors to its own
+  // (hidden) button, which sits exactly under this widget's button.
+  Loader {
+    id: netPanel
+    anchors.fill: parent
+    z: -1
+    source: "file:///usr/share/omarchy/shell/plugins/panels/network/Panel.qml"
+    onLoaded: {
+      item.bar = Qt.binding(function() { return root.bar })
+      for (var i = 0; i < item.children.length; i++) {
+        var c = item.children[i]
+        if (c.slotSize !== undefined) { c.opacity = 0; c.enabled = false }
       }
     }
   }
