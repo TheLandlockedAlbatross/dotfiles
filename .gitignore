@@ -51,6 +51,11 @@
 !.config/hypr/scripts/bglayout/*.py
 !.config/hypr/scripts/tests/*.py
 !.config/hypr/scripts/tests/*.sh
+# Written per machine by ffx, droid and the Stocks panel; hyprland.conf sources them
+.config/hypr/*-windows.conf
+# Laptop-only helpers that stay local
+.config/hypr/scripts/brightness-display-capped.sh
+.config/hypr/scripts/tabber-rec.sh
 !.config/wireplumber/
 !.config/wireplumber/wireplumber.conf.d/
 !.config/wireplumber/wireplumber.conf.d/bluetooth-a2dp-autoconnect.conf
