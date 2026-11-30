@@ -3,6 +3,20 @@
 # Handles MMC suspend issues, filters wake sources so only the power button
 # wakes from suspend, and restores the detachable folio keyboard on resume.
 #
+# v3.3 - Hibernate aware. The machine kept ending up powered off after a
+#   suspend in the bag (three s2idle cycles in two weeks never resumed), so the
+#   sleep bind became suspend-then-hibernate (hibernate is off again since
+#   11/26; that path only runs while omarchy-toggle-hibernate has it on).
+#   systemd runs this hook around
+#   each phase with SYSTEMD_SLEEP_ACTION=suspend|hibernate:
+#     - timer wake between the phases: do nothing, keep the wake sources off,
+#       and arm a watcher that hibernates directly if systemd does not.
+#     - resume from hibernate: the power-button IRQ count comes back from the
+#       image unchanged, so skip that check or every resume would re-suspend.
+#   The deferred re-suspend also tested unit state with `is-active --quiet`,
+#   which is false for a running oneshot ("activating"); it now compares the
+#   state string.
+#
 # v3.2 - Disable spurious wake sources during suspend (touchscreen, ITE8353,
 #   USB 3-5, thunderbolt, AC adapter, lid) and restore them on resume, so the
 #   re-suspend path almost never runs. Every boot since 9/2026 ended in a hung
@@ -107,17 +121,36 @@ power_irq_count() {
 # child of systemd-suspend.service, so logind would reject the request with
 # "Action suspend already in progress". Spawn a detached transient unit that
 # waits for that service to finish, then makes the request.
+#
+# $1 = what to request afterwards (suspend | hibernate)
+# $2 = optional file that must still exist for the request to go ahead
+SLEEP_BUSY_FN='
+    sleep_busy() {
+        local u
+        for u in systemd-suspend systemd-hibernate systemd-suspend-then-hibernate systemd-hybrid-sleep; do
+            case "$(systemctl is-active "$u.service" 2>/dev/null)" in
+                active|activating|deactivating) return 0 ;;
+            esac
+        done
+        return 1
+    }
+'
 schedule_resuspend() {
     /usr/bin/systemd-run --quiet --collect \
-        --description="GZ302 deferred re-suspend" \
-        /bin/bash -c '
-            for i in $(seq 1 60); do
-                systemctl is-active --quiet systemd-suspend.service || break
+        --description="GZ302 deferred re-$1" \
+        /bin/bash -c "$SLEEP_BUSY_FN"'
+            for i in $(seq 1 1200); do
+                sleep_busy || break
                 sleep 0.25
             done
+            if [[ -n "$2" ]]; then
+                [[ -e "$2" ]] || exit 0
+                rm -f "$2"
+            fi
             sleep 8   # let amdgpu / cs35l41 / USB finish resuming first
-            exec systemctl suspend
-        '
+            sleep_busy && exit 0
+            exec systemctl "$1"
+        ' gz302-resleep "$1" "${2:-}"
 }
 
 # Resolve the folio keyboard's USB sysfs dir by VID:PID (re-scans each call,
@@ -186,8 +219,17 @@ restore_rgb() {
     /usr/local/bin/gz302-rgb-restore 2>&1 | logger -t gz302-rgb-restore || true
 }
 
+# $2 is the operation the user asked for; SYSTEMD_SLEEP_ACTION is the phase
+# being run now (differs only for suspend-then-hibernate).
+SLEEP_OP="${2:-suspend}"
+SLEEP_ACTION="${SYSTEMD_SLEEP_ACTION:-$SLEEP_OP}"
+STH_PENDING_FILE="/run/gz302-sth-pending"
+
 case "$1" in
     pre)
+        # Reaching a hibernate phase means systemd is handling the timer wake.
+        [[ "$SLEEP_ACTION" == hibernate ]] && rm -f "$STH_PENDING_FILE"
+
         # Enable gpio-keys wakeup so the power button can wake from s2idle
         echo enabled > "$GPIO_KEYS_WAKEUP" 2>/dev/null
 
@@ -223,14 +265,33 @@ case "$1" in
         ;;
 
     post)
-        log_sleep_stats
+        if [[ "$SLEEP_ACTION" == hibernate ]]; then
+            # Back from hibernate (or it failed and systemd falls back to
+            # suspend). A cold power-on is always the power button, and the
+            # IRQ counter is restored from the image, so there is nothing to
+            # compare. Go straight to the normal resume work.
+            log "Resume from hibernate"
+            rm -f "$POWER_IRQ_FILE" "$RESUSPEND_STATE_FILE" "$STH_PENDING_FILE"
+        else
+            log_sleep_stats
+        fi
         # Only the power button should count as a real wake; otherwise re-suspend.
         if [[ -f "$POWER_IRQ_FILE" ]]; then
             old_count=$(<"$POWER_IRQ_FILE")
             new_count=$(power_irq_count)
             rm -f "$POWER_IRQ_FILE"
 
-            if [[ "${new_count:-0}" -le "${old_count:-0}" ]]; then
+            if [[ "${new_count:-0}" -le "${old_count:-0}" && "$SLEEP_OP" == suspend-then-hibernate && "$SLEEP_ACTION" == suspend ]]; then
+                # Suspend phase of suspend-then-hibernate ended without the
+                # power button: normally systemd's hibernate timer. Stay
+                # quiet (wake sources remain off, no keyboard or RGB work) and
+                # let systemd hibernate. If it does not, because the wake was
+                # something else, the watcher hibernates once systemd is done.
+                log "Timer wake in suspend-then-hibernate; leaving the machine to hibernate"
+                : > "$STH_PENDING_FILE"
+                schedule_resuspend hibernate "$STH_PENDING_FILE"
+                exit 0
+            elif [[ "${new_count:-0}" -le "${old_count:-0}" ]]; then
                 # Spurious wake. Decide whether to re-suspend or bail out.
                 now=$(date +%s)
                 rs_count=0 rs_last=0
@@ -255,7 +316,7 @@ case "$1" in
                     log "Wake was not from power button (IRQ $POWER_IRQ: $old_count -> $new_count), re-suspending (attempt $rs_count/$RESUSPEND_MAX)..."
                     # Leave $MMC_STATE_FILE in place: we are going straight back
                     # to sleep and the next `pre` needs that list.
-                    schedule_resuspend
+                    schedule_resuspend suspend
                     exit 0
                 fi
             else
@@ -263,6 +324,11 @@ case "$1" in
                 rm -f "$RESUSPEND_STATE_FILE"
             fi
         fi
+
+        # Tell ~/.local/bin/bag-guard what kind of wake this was. A hibernate
+        # resume needed the disk passphrase, so a person is there; a wake from
+        # s2idle only needed the power button, which a bag can press.
+        echo "$SLEEP_ACTION" > /run/gz302-last-wake
 
         restore_wake_sources
         log "Resume detected, rebinding MMC and checking folio keyboard..."
