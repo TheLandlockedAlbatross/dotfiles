@@ -15,6 +15,11 @@ scale=$(echo "$mon" | jq -r '.scale')
 # Resolution and rate from monitors.conf (always native landscape dimensions,
 # unlike hyprctl which reports logical/post-transform dimensions)
 config=$(grep -E "^\s*monitor\s*=\s*${name}[,]" ~/.config/hypr/monitors.conf | grep -v '^\s*#' | head -1)
+# External displays are keyed by desc: (port name changes on replug)
+if [ -z "$config" ]; then
+    desc=$(echo "$mon" | jq -r '.description')
+    config=$(grep -F "desc:${desc}," ~/.config/hypr/monitors.conf | grep -v '^\s*#' | head -1)
+fi
 res_rate=$(echo "$config" | cut -d',' -f2 | tr -d ' ')
 phys_w=$(echo "$res_rate" | awk -Fx '{print $1}')
 phys_h=$(echo "$res_rate" | awk -Fx '{print $2}' | cut -d'@' -f1)
