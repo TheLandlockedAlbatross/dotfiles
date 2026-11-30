@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Save which Claude Code chat runs in which herdr pane, and resume them later.
+#   herdr-claude-resume save      record every live claude pane -> session id, per herdr session
+#   herdr-claude-resume restore   relaunch `claude --resume <id>` in each saved pane
+#   herdr-claude-resume list      show the saved map
+# herdr restores tabs, panes and cwds across a reboot but not the processes in them.
+#
+# Each chat is looked up on its own herdr server (the HERDR_SOCKET_PATH in its
+# environment), by its session id, so chats of the hidden fleet session stay in
+# that session. restore skips a server that is not running (start the fleet's
+# with `fleet herdr workspace list` first) and types only into panes whose
+# shell is in the foreground.
+set -euo pipefail
+
+MAP="${XDG_STATE_HOME:-$HOME/.local/state}/herdr/claude-resume.tsv"
+
+# herdr against socket $1.
+hs() { local sock=$1; shift; HERDR_SOCKET_PATH=$sock command herdr "$@"; }
+
+# Start time (field 22 of /proc/<pid>/stat) of pid $1.
+proc_start() {
+    local stat rest
+    local -a fields
+    { stat=$(<"/proc/$1/stat"); } 2>/dev/null || return 1
+    rest=${stat##*) }
+    read -r -a fields <<<"$rest"
+    echo "${fields[19]:-}"
+}
+
+# Value of variable $2 in the environment of pid $1.
+proc_env() { tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | head -1; }
+
+save() {
+    mkdir -p "$(dirname "$MAP")"
+    local tmp n=0 f pid sid start sock pane loc
+    local -A agents=()
+    tmp=$(mktemp "$(dirname "$MAP")/.claude-resume.XXXXXX")
+    shopt -s nullglob
+    for f in "$HOME"/.claude/sessions/*.json; do
+        pid=${f##*/}; pid=${pid%.json}
+        [[ $pid =~ ^[0-9]+$ ]] || continue
+        start=$(proc_start "$pid") || continue
+        # A session file left by a crashed chat can name a reused pid.
+        [[ $(jq -r '.procStart // ""' "$f") == "$start" ]] || continue
+        sid=$(jq -r '.sessionId // ""' "$f" 2>/dev/null) || continue
+        sock=$(proc_env "$pid" HERDR_SOCKET_PATH)
+        pane=$(proc_env "$pid" HERDR_PANE_ID)
+        [[ -n $sid && -n $sock && -n $pane ]] || continue
+        # Agent list of this chat's own server, fetched once per socket.
+        [[ -v agents[$sock] ]] || agents[$sock]=$(hs "$sock" agent list 2>/dev/null || echo '{}')
+        loc=$(jq -r --arg s "$sid" '[.result.agents[]? | select(.agent_session.value == $s)][0] // empty | "\(.pane_id)\t\(.tab_id)"' <<<"${agents[$sock]}")
+        if [[ -z $loc ]]; then
+            # herdr did not tag the session: trust HERDR_PANE_ID only if that
+            # pane really runs this pid (ids of moved panes go stale).
+            hs "$sock" pane process-info --pane "$pane" 2>/dev/null \
+                | jq -e --argjson p "$pid" '.result.process_info.foreground_processes | any(.pid == $p)' >/dev/null || continue
+            loc="$pane"$'\t'$(hs "$sock" pane get "$pane" 2>/dev/null | jq -r '.result.pane.tab_id // ""')
+        fi
+        jq -r --arg sock "$sock" --arg loc "$loc" '[$sock, ($loc | split("\t"))[], .sessionId, .cwd, (.name // "")] | @tsv' "$f" >>"$tmp"
+        n=$((n + 1))
+    done
+    sort -o "$tmp" "$tmp"
+    mv "$tmp" "$MAP"
+    echo "Saved $n chats to $MAP"
+}
+
+# 0 when the shell is the foreground process of pane $2 on socket $1;
+# otherwise prints what runs there.
+shell_in_front() {
+    local info
+    info=$(hs "$1" pane process-info --pane "$2" 2>/dev/null) || { echo "pane gone"; return 1; }
+    jq -e '.result.process_info | .foreground_process_group_id == .shell_pid' >/dev/null <<<"$info" && return 0
+    jq -r '"running " + ([.result.process_info.foreground_processes[]?.name] | unique | join(", "))' <<<"$info"
+    return 1
+}
+
+restore() {
+    [[ -r $MAP ]] || { echo "No saved map at $MAP" >&2; exit 1; }
+    local ok=0 skip=0 fail=0 line sock pane tab sid cwd name info why
+    local -a f sent=()
+    local -A down=()
+    while IFS= read -r line; do
+        # read -a would merge empty fields, so split on tabs with mapfile.
+        mapfile -t -d $'\t' f < <(printf '%s' "$line")
+        sock=${f[0]:-} pane=${f[1]:-} tab=${f[2]:-} sid=${f[3]:-} cwd=${f[4]:-} name=${f[5]:-}; name=${name%$'\n'}
+        if [[ $sock != /* || -z $sid ]]; then
+            echo "skip  $line: saved in an older format, run save again"; skip=$((skip + 1)); continue
+        fi
+        if [[ -v down[$sock] ]] || ! hs "$sock" workspace list >/dev/null 2>&1; then
+            down[$sock]=1
+            echo "skip  $pane  $name: no herdr server at $sock"; skip=$((skip + 1)); continue
+        fi
+        if ! info=$(hs "$sock" pane get "$pane" 2>/dev/null); then
+            echo "skip  $pane  $name: pane no longer exists"; skip=$((skip + 1)); continue
+        fi
+        if [[ -n $tab && $(jq -r '.result.pane.tab_id' <<<"$info") != "$tab" ]]; then
+            echo "skip  $pane  $name: pane moved to another tab"; skip=$((skip + 1)); continue
+        fi
+        if [[ $(jq -r '.result.pane.agent // ""' <<<"$info") == claude ]]; then
+            echo "skip  $pane  $name: claude already running"; skip=$((skip + 1)); continue
+        fi
+        if [[ ! -d $cwd ]]; then
+            echo "skip  $pane  $name: directory gone ($cwd)"; skip=$((skip + 1)); continue
+        fi
+        if ! why=$(shell_in_front "$sock" "$pane"); then
+            echo "skip  $pane  $name: $why"; skip=$((skip + 1)); continue
+        fi
+        local cmd="cd -- $(printf '%q' "$cwd") && claude --resume $(printf '%q' "$sid")"
+        hs "$sock" pane run "$pane" "$cmd" >/dev/null
+        sent+=("$sock"$'\x1f'"$pane"$'\x1f'"$name"$'\x1f'"$cmd")
+    done <"$MAP"
+
+    # Right after a reboot the pane shells may not be up yet and the typed
+    # command is lost, so confirm claude started and resend once if the shell
+    # is still in front.
+    local entry tries
+    for entry in "${sent[@]}"; do
+        IFS=$'\x1f' read -r sock pane name cmd <<<"$entry"
+        for tries in 1 2; do
+            if wait_claude "$sock" "$pane"; then
+                echo "ok    $pane  $name"; ok=$((ok + 1)); continue 2
+            fi
+            [[ $tries == 1 ]] && shell_in_front "$sock" "$pane" >/dev/null && hs "$sock" pane run "$pane" "$cmd" >/dev/null
+        done
+        echo "FAIL  $pane  $name: claude did not start (run: $cmd)"; fail=$((fail + 1))
+    done
+    echo "Resumed $ok, skipped $skip, failed $fail"
+}
+
+wait_claude() {
+    local i
+    for i in {1..20}; do
+        [[ $(hs "$1" pane get "$2" 2>/dev/null | jq -r '.result.pane.agent // ""') == claude ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+case "${1:-}" in
+    save) save ;;
+    restore) restore ;;
+    list) column -t -s $'\t' "$MAP" ;;
+    *) echo "Usage: ${0##*/} save|restore|list" >&2; exit 2 ;;
+esac
