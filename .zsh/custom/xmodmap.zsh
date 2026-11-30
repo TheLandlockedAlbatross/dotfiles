@@ -1,6 +1,6 @@
-# Xmodmap
-if [[ "${PLATFORM}" -eq "Linux" || "${PLATFORM}" -eq "WSL" ]]; then
-    if [[ ! -f ~/.Xmodmap ]]; then
+# Xmodmap: only where xmodmap is installed and an X display is up (skipped on machines without it)
+if (( $+commands[xmodmap] )) && [[ -n "${DISPLAY}" ]]; then
+    if [[ ! -s ~/.Xmodmap ]]; then
         xmodmap -pke > ~/.Xmodmap
     fi
     xmodmap ~/.Xmodmap
