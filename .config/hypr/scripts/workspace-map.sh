@@ -188,6 +188,8 @@ load_slots() {
 # a panel somebody else's decade.
 save_slots() {
   local slot tmp
+  # The laptop view is derived per call; the table on disk keeps the real one.
+  $COMPACTED && return 0
   mkdir -p "$STATE_DIR" || return 1
   tmp=$(mktemp "$SLOTS_FILE.XXXXXX") || return 1
   for (( slot = 0; slot < DECADES; slot++ )); do
@@ -370,7 +372,51 @@ prepare() {
   fi
   load_slots
   seed_slots
+  compact_slots
   resolve_targets
+  return 0
+}
+
+# Laptop mode. A laptop meets a different external every week, so permanent
+# per-panel decades push whatever is plugged in onto Super+Alt or Super+Caps.
+# While a built-in panel (eDP/LVDS/DSI) is connected it always owns decade 0
+# and the connected externals take decades 1, 2, 3 in the order the slot table
+# remembers them (panels it has never seen go last, in layout order), so the
+# first external is always the Caps layer. In memory only: the table on disk
+# keeps its pairings, and a desktop with no built-in panel never gets here.
+# WS_MAP_COMPACT=false in workspace-map.conf turns it off, true forces it.
+COMPACTED=false
+compact_slots() {
+  local name key internal="" i=0 next=1
+  local -a ext=()
+  COMPACTED=false
+  [[ $MODE == decade ]] || return 0
+  [[ ${WS_MAP_COMPACT:-auto} == false ]] && return 0
+  for name in "${MON_NAMES[@]}"; do
+    if [[ -z $internal && $name =~ ^(eDP|LVDS|DSI) ]]; then internal=$name; fi
+  done
+  [[ -n $internal || ${WS_MAP_COMPACT:-auto} == true ]] || return 0
+  # Externals sorted by remembered slot; never-seen panels keep layout order.
+  mapfile -t ext < <(
+    i=0
+    for name in "${MON_NAMES[@]}"; do
+      [[ $name == "$internal" ]] && continue
+      key=${MON_KEY[$name]}
+      printf '%d\t%d\t%s\n' "${SLOT_OF[$key]:-99}" "$i" "$name"
+      (( i += 1 ))
+    done | sort -n -k1,1 -k2,2 | cut -f3)
+  SLOT_OF=(); OWNER=()
+  if [[ -n $internal ]]; then
+    SLOT_OF[${MON_KEY[$internal]}]=0; OWNER[0]=${MON_KEY[$internal]}
+  else
+    next=0
+  fi
+  for name in "${ext[@]}"; do
+    (( next < DECADES )) || break
+    SLOT_OF[${MON_KEY[$name]}]=$next; OWNER[$next]=${MON_KEY[$name]}
+    (( next += 1 ))
+  done
+  COMPACTED=true
   return 0
 }
 
