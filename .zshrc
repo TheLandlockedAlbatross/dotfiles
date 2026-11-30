@@ -1,4 +1,6 @@
 #!/bin/zsh
+# zsh-only: if bash sources this by mistake, stop before the zsh syntax below and say how to switch
+[ -n "$ZSH_VERSION" ] || { echo "~/.zshrc is zsh-only; to switch run: exec zsh" >&2; return 0 2>/dev/null || exit 0; }
 
 ####################################################################################################
 # Preliminary
@@ -36,9 +38,9 @@ prompt-pick() {
     print "Prompt set to '${choice}' — run 'exec zsh' to apply."
 }
 
-# First run (no saved choice yet): ask, but only on a real terminal
-if [[ -z "$ZSH_PROMPT" && -t 0 && -t 1 ]]; then
-    prompt-pick
+# No saved choice: use the omarchy prompt (starship + ~/.config/starship.toml) without asking
+if [[ -z "$ZSH_PROMPT" ]]; then
+    (( $+commands[starship] )) && ZSH_PROMPT=starship || ZSH_PROMPT=none
 fi
 
 case "$ZSH_PROMPT" in
@@ -116,6 +118,13 @@ mkdir -p "${ZSH_CUSTOM}"
 # bash-specific inits). Sourced before the custom files below so those can override.
 if [[ -d ~/.local/share/omarchy/default/bash ]]; then
     source ~/.local/share/omarchy/default/bash/envs
+    # On a re-source (r, source ~/.zshrc) an earlier alias of the same name (n, open, ...)
+    # would expand inside `name() {` and break the parse, so drop those aliases first.
+    () {
+        local -a fns=(${(f)"$(grep -hoE '^[A-Za-z0-9_-]+\(\)' ~/.local/share/omarchy/default/bash/{aliases,functions} 2>/dev/null)"})
+        (( $#fns )) && unalias ${fns%\(\)} 2>/dev/null
+        return 0
+    }
     source ~/.local/share/omarchy/default/bash/aliases
     source ~/.local/share/omarchy/default/bash/functions
 fi
