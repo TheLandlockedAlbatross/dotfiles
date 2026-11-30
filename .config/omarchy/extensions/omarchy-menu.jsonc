@@ -28,6 +28,19 @@
   // fields are kept unless overridden.
   // "about": {"icon":"","label":"About","action":"omarchy-launch-or-focus-tui \"zsh -c 'fastfetch; read -k 1'\""},
 
+  // Setup > System Sleep. Suspend is the stock omarchy-toggle-suspend, which has
+  // no row of its own. Hibernation is ~/.local/bin/omarchy-toggle-hibernate,
+  // which only Claudius has (the row is hidden elsewhere); it is off by default
+  // because a hibernate restore froze the desktop on 11/25/26, and turning it
+  // on shows the warning and asks first.
+  // System > Hibernate keeps stock's conditions (4.5 adds omarchy-sleep-disabled,
+  // checked only where that command exists) and, where the toggle exists, also
+  // needs it on. An override replaces the whole field, hence the full copy.
+  "setup.sleep": {"icon":"󰒲","label":"System Sleep","aliases":["sleep"],"when":"command -v omarchy-toggle-suspend || command -v omarchy-toggle-hibernate"},
+  "setup.sleep.suspend": {"icon":"󰒲","label":"Suspend","when":"command -v omarchy-toggle-suspend","checked":"! omarchy-toggle-enabled suspend-off","action":"omarchy-toggle-suspend"},
+  "setup.sleep.hibernate": {"icon":"󰤁","label":"Hibernation","aliases":["hibernate","hibernation"],"when":"command -v omarchy-toggle-hibernate","checked":"omarchy-toggle-hibernate status","action":"omarchy-launch-floating-terminal-with-presentation omarchy-toggle-hibernate"},
+  "system.hibernate": {"when":"omarchy-hibernation-available && ! { command -v omarchy-sleep-disabled && omarchy-sleep-disabled; } && { ! command -v omarchy-toggle-hibernate || omarchy-toggle-hibernate status; }"},
+
   // fontget (~/.local/bin/fontget): sudo-less CUSTOM- installs from dafont.com,
   // 1001fonts.com or fontmeme.com into ~/.local/share/fonts/custom, same flow as
   // the stock Nerd Font rows next to them (floating presentation terminal +
