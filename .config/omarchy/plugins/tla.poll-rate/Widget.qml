@@ -47,7 +47,7 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰓅 " + root.value
-    fontSize: Style.font.caption
+    fontSize: Style.bar.iconFont
     tooltipText: "Poll rate in seconds of script-driven bar widgets"
     onPressed: function() {
       if (root.bar) root.bar.run("\"$HOME/.config/waybar/poll-rate-menu.sh\"")
