@@ -401,6 +401,10 @@ prepare() {
     MODE=decade
     mode_set decade
   fi
+  # Cleared before seed_slots so a newly seen panel is saved to the table even
+  # when an earlier prepare in this process (claim, then apply) left laptop
+  # mode on; compact_slots sets it again if it still applies.
+  COMPACTED=false
   load_slots
   seed_slots
   compact_slots
@@ -473,6 +477,12 @@ cmd_claim() {
   local name key s target old took=0
   local -A live=()
   prepare || exit 0
+  # Laptop mode hands every connected display a decade on the fly, so there is
+  # never a homeless one, and the table on disk is not this view anyway.
+  if $COMPACTED; then
+    notify "Laptop mode: every connected display already has a decade; nothing to claim"
+    return 0
+  fi
   for name in "${MON_NAMES[@]}"; do live[${MON_KEY[$name]}]=1; done
   for name in "${MON_NAMES[@]}"; do
     key=${MON_KEY[$name]}
