@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = "tla.recent:ctx"
@@ -67,7 +68,8 @@ def main():
     # Only touch Herdr when the value moved; the statusline can fire every 300 ms.
     state_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR") or os.path.expanduser("~/.local/state/herdr/plugins/tla.recent")
     cache_dir = os.path.join(state_dir, "ctx")
-    cache = os.path.join(cache_dir, pane_id.replace(":", "_") + ".txt")
+    # Pane ids repeat across herdr sessions, so the socket is part of the key.
+    cache = os.path.join(cache_dir, f"{pane_id.replace(':', '_')}_{zlib.crc32(sock_path.encode()):08x}.txt")
     try:
         with open(cache) as f:
             if f.read() == (tokens["ctx_sort"] or ""):
