@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Hyprland
 import Quickshell.Io
 import qs.Commons
 import qs.Ui
@@ -12,6 +13,24 @@ import qs.Ui
 BarWidget {
   id: root
   moduleName: "tla.brightness"
+
+  // Each bar surface shows and drives its own display. Under waybar the scripts
+  // got this from WAYBAR_OUTPUT_NAME; without it every bar fell back to the
+  // focused monitor and they all showed the same number. Same lookup as
+  // tla.workspaces: window screen, then the bar's slot, then focused.
+  readonly property string screenName: {
+    var w = QsWindow.window
+    if (w && w.screen && w.screen.name) return String(w.screen.name)
+    if (root.bar && root.bar.slotScreenName && root.parent) {
+      var n = root.bar.slotScreenName(root.parent)
+      if (n) return n
+    }
+    return Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : ""
+  }
+  // Shell-quoted env prefix for every script this widget runs.
+  readonly property string envPrefix: screenName !== ""
+    ? "WAYBAR_OUTPUT_NAME='" + screenName.replace(/'/g, "") + "' " : ""
+  onScreenNameChanged: { root.holdUntil = 0; refresh() }
 
   property string label: ""
   property string tip: ""
@@ -39,7 +58,7 @@ BarWidget {
     root.holdUntil = Date.now() + 800
   }
   function run(cmd) {
-    if (root.bar) root.bar.run(cmd)
+    if (root.bar) root.bar.run(root.envPrefix + cmd)
     refreshSoon.restart()
   }
 
@@ -54,7 +73,7 @@ BarWidget {
 
   Process {
     id: readProc
-    command: ["bash", "-c", "\"$HOME/.config/waybar/screen-brightness.sh\""]
+    command: ["bash", "-c", root.envPrefix + "\"$HOME/.config/waybar/screen-brightness.sh\""]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
