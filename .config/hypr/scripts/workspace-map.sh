@@ -356,7 +356,38 @@ apply_rules() {
     [[ -n $cur && $cur != "$mon" ]] && batch+="dispatch moveworkspacetomonitor $ws $mon;"
   done
   [[ -n $batch ]] && hyprctl --batch "$batch" >/dev/null
+  home_displays "$@"
   return 0
+}
+
+# A display that just appeared shows whatever workspace Hyprland picked before
+# the rules caught up: with every decade bound to the panels already there that
+# is 41, which no key reaches, and re-homing never touches it because nothing
+# else lives there. Send any display whose visible workspace is not one of its
+# own to its own first workspace (default:true, else the first it hosts), then
+# hand focus back to where it was.
+home_displays() {
+  $WHAT_IF && return 0
+  local line ws mon name active focused batch=""
+  local -A rule=() home=() homedef=()
+  for line in "$@"; do
+    ws=${line#workspace = }; ws=${ws%%,*}
+    mon=${line#*monitor:}; mon=${mon%%,*}
+    rule["$ws"]=$mon
+    [[ -z ${home[$mon]:-} ]] && home["$mon"]=$ws
+    [[ $line == *default:true* && -z ${homedef[$mon]:-} ]] && homedef["$mon"]=$ws
+  done
+  focused=""
+  while IFS=$'\t' read -r name active; do
+    ws=${homedef[$name]:-${home[$name]:-}}
+    [[ -n $ws ]] || continue
+    [[ ${rule[$active]:-} == "$name" ]] && continue
+    batch+="dispatch focusmonitor $name;dispatch workspace $ws;"
+  done < <(monitors_json | jq -r '.[] | select(.disabled | not) | "\(.name)\t\(.activeWorkspace.id)"')
+  [[ -n $batch ]] || return 0
+  focused=$(monitors_json | jq -r '.[] | select(.focused) | .name')
+  [[ -n $focused ]] && batch+="dispatch focusmonitor $focused;"
+  hyprctl --batch "$batch" >/dev/null
 }
 
 # Load monitors, settle the mode, seed the slot table and resolve targets.
