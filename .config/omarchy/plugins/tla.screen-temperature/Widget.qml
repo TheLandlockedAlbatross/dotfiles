@@ -31,9 +31,24 @@ BarWidget {
   }
 
   function refresh() { if (!tempProc.running) tempProc.running = true }
+  // Same stepping/wrap math as cycle-temperature.sh, so the label can move
+  // the instant you click or scroll instead of waiting for the next poll.
+  function nextTemp(t, step) {
+    var abs = Math.abs(step), next
+    if (abs >= 500) {
+      next = step < 0 ? Math.floor((t - 1) / abs) * abs : Math.floor((t + abs) / abs) * abs
+      if (next === t) next = t + step
+    } else next = t + step
+    if (next < 1000) next = 10000
+    else if (next > 10000) next = 1000
+    return next
+  }
+
+  property double holdUntil: 0
   function cycle(step) {
+    if (root.has) root.temp = nextTemp(root.temp, step)
+    root.holdUntil = Date.now() + 800
     if (root.bar) root.bar.run("\"$HOME/.config/waybar/cycle-temperature.sh\" " + step)
-    Qt.callLater(root.refresh)
   }
 
   visible: has
@@ -51,6 +66,7 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (Date.now() < root.holdUntil) return
         var t = parseInt(String(text).trim(), 10)
         root.temp = isNaN(t) ? 0 : t
       }
