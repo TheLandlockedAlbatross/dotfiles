@@ -4,7 +4,7 @@
   "name": "Decade workspaces",
   "version": "1.0.0",
   "author": "tla",
-  "description": "Workspace digits for the decade-per-monitor layout; focused workspace keeps its number, highlighted in the theme accent color instead of a block glyph",
+  "description": "Workspace digits for the decade-per-monitor layout (1 2 ... 9 0 on every display; set \"labels\": \"number\" on the shell.json entry for real workspace numbers); focused workspace is highlighted in the theme accent color",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Widget.qml" },
   "barWidget": {

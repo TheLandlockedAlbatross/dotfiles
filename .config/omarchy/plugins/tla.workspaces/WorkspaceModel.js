@@ -55,12 +55,32 @@ function placement(id, hostDescription, slots, mode, connectedDescriptions, deca
   return result
 }
 
-// Digit-row label: position within the decade (11 -> 1, 20 -> 0). A borrowed
-// workspace shows its full number, since its position digit would repeat one
-// of the host display's own.
-function label(id, displaced, decadeSize) {
-  if (displaced) return String(id)
+// What a workspace button shows.
+//   style "position" (default)  its place within the decade, the digit you
+//                               press to reach it: 11 -> 1, 20 -> 0. Every
+//                               display reads 1 2 ... 9 0.
+//   style "number"              the real workspace number: 11, 20.
+// A borrowed workspace always shows its real number, since its position digit
+// would repeat one of the host display's own.
+function labelStyle(value) {
+  var style = String(value === undefined || value === null ? "" : value).toLowerCase()
+  return style === "number" || style === "numbers" || style === "real" || style === "id" ? "number" : "position"
+}
+
+function label(id, displaced, decadeSize, style) {
+  if (displaced || labelStyle(style) === "number") return String(id)
   var size = decadeSize > 0 ? decadeSize : DEFAULT_DECADE_SIZE
   var digit = id % size
   return String(digit === 0 && size === 10 ? 0 : digit)
+}
+
+// Tooltip text. Plain strings here rather than a translations file: the
+// shell's Translations type only exists from Omarchy 4.5, and this widget also
+// runs on 4.0.
+function tooltip(id, place) {
+  if (!place || !place.displaced) return "Workspace " + id
+  var owner = place.owner || "an unknown display"
+  return place.ownerConnected
+    ? "Workspace " + id + " is away from home\nIt belongs on " + owner + " but was moved to this display."
+    : "Workspace " + id + " is borrowed\nIts own display (" + owner + ") is disconnected, so it is shown here.\nIt moves back when that display returns."
 }
