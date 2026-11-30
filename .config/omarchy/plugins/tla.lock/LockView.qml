@@ -155,7 +155,7 @@ Item {
       anchors.fill: parent
       hoverEnabled: true
       onClicked: { root.wakeRequested(); root.forcePasswordFocus() }
-      onPositionChanged: { root.wakeRequested(); root.pointerMoved() }
+      onPositionChanged: root.pointerMoved()  // movement alone never wakes the displays; click or type
     }
 
     BorderSurface {
