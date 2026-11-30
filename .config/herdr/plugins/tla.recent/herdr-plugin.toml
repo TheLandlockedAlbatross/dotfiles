@@ -1,0 +1,58 @@
+id = "tla.recent"
+name = "Recent"
+version = "0.1.0"
+min_herdr_version = "0.8.0"
+description = "Tabs mirror the Agents order: done/working/idle (recent) or biggest context first (ctx), each toggled with one action"
+platforms = ["linux"]
+
+# Reapply the Agents view after a server restart when recent mode is on.
+[[startup]]
+command = ["python3", "recent.py", "startup"]
+
+[[actions]]
+id = "toggle"
+title = "Toggle recent mode"
+contexts = ["global"]
+command = ["python3", "recent.py", "toggle"]
+
+[[actions]]
+id = "ctx"
+title = "Toggle context-size sort"
+contexts = ["global"]
+command = ["python3", "recent.py", "ctx"]
+
+[[actions]]
+id = "on"
+title = "Recent mode on"
+contexts = ["global"]
+command = ["python3", "recent.py", "on"]
+
+[[actions]]
+id = "off"
+title = "Recent mode off"
+contexts = ["global"]
+command = ["python3", "recent.py", "off"]
+
+[[actions]]
+id = "status"
+title = "Recent mode status"
+contexts = ["global"]
+command = ["python3", "recent.py", "status"]
+
+# Re-sort the tab row from agent state. Focus events cover done -> idle, which
+# happens when a done pane is viewed.
+[[events]]
+on = "pane.agent_status_changed"
+command = ["python3", "recent.py", "event"]
+
+[[events]]
+on = "pane.agent_detected"
+command = ["python3", "recent.py", "event"]
+
+[[events]]
+on = "tab.focused"
+command = ["python3", "recent.py", "event"]
+
+[[events]]
+on = "tab.created"
+command = ["python3", "recent.py", "event"]
