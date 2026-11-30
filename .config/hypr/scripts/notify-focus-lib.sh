@@ -2,7 +2,8 @@
 
 # Shared state and daemon helpers for the notify-focus auto-focus feature.
 # Sourced by notify-focus-tag.sh (toggle), notify-focus-list.sh (popup),
-# and notify-focus-menu.sh (omarchy dropdown).
+# and notify-focus-menu.sh (omarchy dropdown). All notifications go through
+# the omarchy shell (omarchy-notification-send), never mako or notify-send.
 
 NF_STATE_FILE="/tmp/hypr-notify-focus-tags"
 NF_DAEMON_SCRIPT="$HOME/.config/hypr/scripts/notify-focus-daemon.sh"
@@ -20,27 +21,85 @@ nf_record_prev() {
   return 0
 }
 
-# Tier 2: a persistent, clickable badge instead of a switch. One pending alert
-# per window, guarded by a lock file. Shared by the daemon and the Claude Code
-# notification hook, so the lock also dedupes across the two trigger paths.
+# Where the omarchy shell records the toasts it has on screen. The layout
+# depends on the shell version, and nf_live_toasts is the only reader of it:
+#   4.5+   live.json, one array of rows, oldest first (beside history.json
+#          and quiet.json). A replaced toast keeps its place in the array.
+#   4.0.x  one compact JSON file per toast, <timestamp-ms>-<id>.json, so the
+#          name order is the arrival order.
+# Both carry the fields used here: app, summary and originalId (the id
+# omarchy-notification-send -p prints). NF_NOTIFY_STATE_DIR overrides the
+# folder for tests.
+NF_NOTIFY_STATE_DIR="${NF_NOTIFY_STATE_DIR:-$HOME/.local/state/omarchy/notifications}"
+
+# nf_live_toasts — print the toasts on screen as one JSON array, oldest first,
+# each row {app, summary, originalId}. Prints [] when there are none or the
+# state cannot be read (a file caught mid-write reads as nothing this time).
+nf_live_toasts() {
+  local dir="$NF_NOTIFY_STATE_DIR" rows files f
+  if [[ -f "$dir/live.json" ]]; then
+    rows=$(jq -c 'if type == "array" then map({app, summary, originalId}) else [] end' \
+      "$dir/live.json" 2>/dev/null)
+  else
+    files=()
+    for f in "$dir"/[0-9]*-[0-9]*.json; do [[ -f "$f" ]] && files+=("$f"); done
+    if ((${#files[@]})); then
+      rows=$(jq -cs 'map({app, summary, originalId})' "${files[@]}" 2>/dev/null)
+    fi
+  fi
+  printf '%s\n' "${rows:-[]}"
+}
+
+# nf_newest_toast_is <summary> — true when the newest toast on screen has
+# this summary.
+nf_newest_toast_is() {
+  nf_live_toasts | jq -e --arg s "$1" 'length > 0 and .[-1].summary == $s' >/dev/null 2>&1
+}
+
+# nf_toast_on_screen <id> <app> — true while toast <id> from <app> is on screen.
+nf_toast_on_screen() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  nf_live_toasts | jq -e --argjson id "$1" --arg app "$2" \
+    'any(.[]; .app == $app and .originalId == $id)' >/dev/null 2>&1
+}
+
+# nf_toast <glyph> <headline> [description] — a stock Omarchy confirmation toast
+# (same look as "Theme changed" and friends; shows through do-not-disturb).
+nf_toast() { omarchy-notification-send -g "$1" "$2" "${3:-}"; }
+
+# nf_label <address> — the window's title as a person would name it, falling
+# back to its class. Never the address.
+nf_label() {
+  hyprctl clients -j | jq -r --arg a "$1" \
+    '.[] | select(.address == $a) | (if (.title // "") != "" then .title else (.class // "window") end) | .[0:60]'
+}
+
+nf_alert_file() { echo "/tmp/hypr-notify-focus-alert-${1//x/}"; }
+
+# Tier 2: a persistent, clickable toast instead of a switch. It names the window
+# (headline) and where it is (description); clicking it jumps there. The toast's
+# id is remembered per window so a repeat updates the one already on screen
+# rather than stacking another. Shared by the daemon and the Claude Code
+# notification hook, which dedupes across the two trigger paths as well.
 nf_raise_alert() {
-  local addr="$1" ws lock
-  lock="/tmp/hypr-notify-focus-alert-${addr//x/}"
-  [[ -e "$lock" ]] && return 0
-  ws=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | .workspace.id')
-  [[ -z "$ws" ]] && return 0
-  # setsid: the badge waits (possibly forever) for a click, so it must not die
-  # with whichever short-lived script raised it.
-  setsid bash -c '
-    touch "$1"
-    # Compact badge: the summary is just the workspace number. The address goes
-    # in the body purely to keep same-workspace alerts from grouping into one —
-    # the mako criteria hides the body via format, so only the number shows.
-    action=$(notify-send -a notify-focus -c notify-focus-alert -t 0 \
-      -A default="Go to workspace" "$2" "$3")
-    [[ "$action" == "default" ]] && "$HOME/.config/hypr/scripts/notify-focus-goto.sh" "$3"
-    rm -f "$1"
-  ' _ "$lock" "$ws" "$addr" &
+  local addr="$1" win ws class title idfile id
+  win=$(hyprctl clients -j | jq -c --arg a "$addr" '.[] | select(.address == $a)')
+  [[ -z "$win" ]] && return 0
+  ws=$(jq -r '.workspace.id' <<<"$win")
+  class=$(jq -r '.class // "window"' <<<"$win")
+  title=$(jq -r '(if (.title // "") != "" then .title else (.class // "window") end) | .[0:60]' <<<"$win")
+  idfile=$(nf_alert_file "$addr")
+  id=$(cat "$idfile" 2>/dev/null)
+  # Only reuse the id while that toast is still ours and still on screen; ids
+  # restart from 1 with the shell, so a stale one could name someone else's.
+  if ! nf_toast_on_screen "$id" notify-focus; then
+    id=0
+  fi
+  # app-name notify-focus: the daemon skips its own alerts by that name.
+  # Critical urgency is what keeps the toast up until it is clicked or dismissed.
+  omarchy-notification-send --app-name notify-focus -g 󰂚 -u critical -r "$id" -p \
+    "$title" "Workspace $ws · $class" \
+    --exec "$HOME/.config/hypr/scripts/notify-focus-goto.sh" "$addr" > "$idfile" 2>/dev/null
   return 0
 }
 
@@ -68,6 +127,7 @@ nf_untag() {
   local tmp
   tmp=$(mktemp)
   jq --arg addr "$1" '[.[] | select(.address != $addr)]' "$NF_STATE_FILE" > "$tmp" && mv "$tmp" "$NF_STATE_FILE"
+  rm -f "$(nf_alert_file "$1")"
   nf_stop_daemon_if_empty
 }
 

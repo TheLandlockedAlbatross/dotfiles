@@ -14,24 +14,27 @@ class=$(jq -r '.class' <<<"$window")
 title=$(jq -r '.title' <<<"$window")
 
 if [[ -z "$address" || "$address" == "null" ]]; then
-  notify-send -a notify-focus "No focused window"
+  nf_toast 󰄰 "Auto-focus" "No focused window"
   exit 1
 fi
+
+label="${title:0:60}"
+[[ -z "$label" ]] && label="$class"
 
 case "$(nf_tier "$address")" in
 "")
   # untagged -> Tier 1
   nf_tag "$address" "$pid" "$class" "$title" 1
-  notify-send -a notify-focus -u normal "Auto-focus: Tier 1 (auto-switch)" "$class — ${title:0:40}"
+  nf_toast 󱐋 "Auto-focus: switch to window" "$label"
   ;;
 1)
   # Tier 1 -> Tier 2
   nf_tag "$address" "$pid" "$class" "$title" 2
-  notify-send -a notify-focus -u normal "Auto-focus: Tier 2 (alert)" "$class — ${title:0:40}"
+  nf_toast 󰂚 "Auto-focus: alert only" "$label"
   ;;
 *)
   # Tier 2 -> untagged
   nf_untag "$address"
-  notify-send -a notify-focus -u low "Auto-focus disabled" "$class — ${title:0:40}"
+  nf_toast 󰄰 "Auto-focus off" "$label"
   ;;
 esac

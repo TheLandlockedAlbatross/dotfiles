@@ -29,7 +29,7 @@ mapfile -t lines < <(jq -r --slurpfile state "$NF_STATE_FILE" --argjson cur "$cu
 ' <<<"$clients")
 
 if [[ ${#lines[@]} -eq 0 ]]; then
-  notify-send -a notify-focus -u low "Auto-focus" "No open windows"
+  nf_toast 󰄰 "Auto-focus" "No open windows"
   exit 0
 fi
 
@@ -43,7 +43,7 @@ done
 [[ -z "$addr" ]] && exit 0
 
 win=$(jq -c --arg a "$addr" '.[] | select(.address == $a)' <<<"$clients")
-label=$(jq -r '.class + " — " + (.title[0:40])' <<<"$win")
+label=$(jq -r '(if (.title // "") != "" then .title else (.class // "window") end) | .[0:60]' <<<"$win")
 tier=$(nf_tier "$addr")
 
 # Build the tier-chooser options based on current state.
@@ -60,15 +60,15 @@ action=$(echo -e "$choices" | walker_menu "$label")
 case "$action" in
 *"Tier 1"*)
   nf_tag "$addr" "$(jq -r '.pid' <<<"$win")" "$(jq -r '.class' <<<"$win")" "$(jq -r '.title' <<<"$win")" 1
-  notify-send -a notify-focus -u normal "Auto-focus enabled (Tier 1)" "$label"
+  nf_toast 󱐋 "Auto-focus: switch to window" "$label"
   ;;
 *"Tier 2"*)
   nf_tag "$addr" "$(jq -r '.pid' <<<"$win")" "$(jq -r '.class' <<<"$win")" "$(jq -r '.title' <<<"$win")" 2
-  notify-send -a notify-focus -u normal "Auto-focus enabled (Tier 2)" "$label"
+  nf_toast 󰂚 "Auto-focus: alert only" "$label"
   ;;
 *Untag*)
   nf_untag "$addr"
-  notify-send -a notify-focus -u low "Auto-focus disabled" "$label"
+  nf_toast 󰄰 "Auto-focus off" "$label"
   ;;
 *)
   exit 0 ;; # escaped the chooser — leave as-is, don't loop
