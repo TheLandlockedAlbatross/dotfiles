@@ -44,6 +44,8 @@
 # Vendored omarchy 3.8.4 default hypr confs (survive the omarchy 4 conf->lua switch)
 !.config/hypr/omarchy3-defaults/
 !.config/hypr/omarchy3-defaults/**
+!.config/hypr/conf.d/
+!.config/hypr/conf.d/60-bitwarden.conf
 !.config/xdg-desktop-portal/
 !.config/xdg-desktop-portal/hyprland-portals.conf
 !.config/hypr/scripts/
