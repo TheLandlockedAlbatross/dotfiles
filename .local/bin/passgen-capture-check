@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""passgen-capture-check: is the passphrase popup hidden from screen capture?
+
+Finds the mapped layer with namespace tla-passgen (hyprctl layers), captures the
+middle of it (where the card is) and one corner (scrim) with grim into memory,
+and checks every byte is 0. Hyprland's `no_screen_share` layer rule makes a
+protected layer capture as solid black; it is applied when the layer is mapped,
+so this must run after each open.
+
+Exit 0: black (protected). 1: not black (rule missing or not applied).
+2: no popup layer found, or grim failed. Prints one word: safe, exposed, error.
+No pixels are written anywhere.
+
+  passgen-capture-check [--namespace NS] [--wait SECONDS]
+"""
+import json, subprocess, sys, time
+
+NS = 'tla-passgen'
+WAIT = 1.0
+
+
+def layers(ns):
+    out = subprocess.run(['/usr/bin/hyprctl', 'layers', '-j'], capture_output=True, text=True, timeout=3).stdout
+    found = []
+    for mon in json.loads(out or '{}').values():
+        for level in mon.get('levels', {}).values():
+            found += [l for l in level if l.get('namespace') == ns]
+    return found
+
+
+def black(x, y, w, h):
+    r = subprocess.run(['/usr/bin/grim', '-g', f'{x},{y} {w}x{h}', '-t', 'ppm', '-'], capture_output=True, timeout=5)
+    if r.returncode != 0 or not r.stdout.startswith(b'P6'):
+        raise RuntimeError('grim failed')
+    data = r.stdout.split(b'\n', 3)[3]
+    ok = bool(data) and data.count(0) == len(data)
+    r = data = None
+    return ok
+
+
+def main(argv):
+    ns, wait = NS, WAIT
+    if '--namespace' in argv:
+        ns = argv[argv.index('--namespace') + 1]
+    if '--wait' in argv:
+        wait = float(argv[argv.index('--wait') + 1])
+    deadline = time.monotonic() + wait
+    try:
+        found = layers(ns)
+        while not found and time.monotonic() < deadline:
+            time.sleep(0.05)
+            found = layers(ns)
+        if not found:
+            print('error'); return 2
+        for l in found:
+            x, y, w, h = l['x'], l['y'], l['w'], l['h']
+            cw, ch = min(400, w), min(120, h)
+            regions = [(x + (w - cw) // 2, y + (h - ch) // 2, cw, ch), (x + 4, y + 4, min(64, w), min(64, h))]
+            if not all(black(*g) for g in regions):
+                print('exposed'); return 1
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        print('error'); return 2
+    print('safe'); return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
