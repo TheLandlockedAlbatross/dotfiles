@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# passgen-copy: passphrases from passgen onto the clipboard for a short time,
+# never into clipboard history.
+#
+#   passgen-copy                  open the passphrase popup (shell plugin tla.passgen:
+#                                 preview, word count, Copy, Save to Bitwarden); when the
+#                                 shell is not running, falls back to --direct
+#   passgen-copy --direct [passgen options]
+#                                 generate, copy and confirm without the popup
+#   passgen-copy --stdin [--save] copy the passphrase given on stdin (what the popup
+#                                 runs); --save also opens bw-save-login for it
+#
+# Rules kept everywhere:
+#  - the passphrase moves on stdin, pipes and a 0600 FIFO only: never argv, env or disk
+#  - copied with `wl-copy --sensitive`, which the shell's clipboard manager skips
+#  - cleared after PASSGEN_CLEAR_SECONDS (default 45) if the clipboard still holds it,
+#    compared by sha256
+#  - one confirmation toast, gone after PASSGEN_TOAST_SECONDS (default 5): save it in
+#    Bitwarden first, phone clipboard sync warning; it never shows the passphrase
+set -euo pipefail
+umask 077
+
+TIMEOUT=${PASSGEN_CLEAR_SECONDS:-45}
+[[ $TIMEOUT =~ ^[0-9]+$ ]] || TIMEOUT=45
+TOAST=${PASSGEN_TOAST_SECONDS:-5}
+[[ $TOAST =~ ^[0-9]+$ ]] || TOAST=5
+SELF=$(realpath -- "$0")
+BIN=$(dirname -- "$SELF")
+RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/passgen
+TITLE="Passphrase copied"
+PLUGIN=tla.passgen
+
+fail() { notify-send -a Passgen -u critical "Passphrase not copied" "$1"; echo "passgen-copy: $1" >&2; exit 1; }
+
+# Close our toast on whichever server owns org.freedesktop.Notifications. The
+# Omarchy shell keeps a visible card when its sender calls CloseNotification
+# ("visible snapshots outlive their sender"), so it gets its own dismiss IPC;
+# mako honours CloseNotification. Both also expire a low-urgency toast on -t.
+close_toast() {
+  local nid=$1
+  if [[ $nid =~ ^[0-9]+$ ]]; then
+    gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+      --method org.freedesktop.Notifications.CloseNotification "$nid" >/dev/null 2>&1 || true
+  fi
+  omarchy-shell -q notifications dismiss "$TITLE" >/dev/null 2>&1 || true
+}
+
+# copy_and_confirm SAVE: the passphrase is in $pass.
+copy_and_confirm() {
+  local save=$1 hash nid phone="" phone_line body title=$TITLE
+  [[ -n $pass && $pass != *$'\n'* ]] || fail "no passphrase received"
+  # printf is a shell builtin: the passphrase reaches sha256sum and wl-copy on stdin only
+  hash=$(printf '%s' "$pass" | sha256sum | cut -d' ' -f1)
+  printf '%s' "$pass" | wl-copy --sensitive || fail "wl-copy failed"
+
+  still_ours() { [[ $(wl-paste --no-newline 2>/dev/null | sha256sum | cut -d' ' -f1) == "$hash" ]]; }
+  ( sleep "$TIMEOUT"; if still_ours; then wl-copy --clear; fi ) &
+  local timer=$!
+
+  pgrep -x scrcpy >/dev/null 2>&1 && phone+="scrcpy "
+  pgrep -x sunshine >/dev/null 2>&1 && phone+="Sunshine "
+  if [[ -n $phone ]]; then
+    phone_line="Phone clipboard sync is running (${phone% }) and may copy it to the phone."
+  else
+    phone_line="Phone clipboard sync (scrcpy, Sunshine) would copy it to the phone."
+  fi
+  body="Save it in Bitwarden before you use it. Clears from the clipboard in ${TIMEOUT} s; not in clipboard history. ${phone_line}"
+  [[ $save == 1 ]] && title="Passphrase copied, opening Bitwarden save"
+
+  # Low urgency with an explicit expiry: the Omarchy shell (low minimum 5 s) and
+  # mako both take it off screen after TOAST seconds; close_toast is the backstop.
+  nid=$(notify-send -a Passgen -u low -t $((TOAST * 1000)) -p "$title" "$body" 2>/dev/null || true)
+  ( sleep "$TOAST"; sleep 0.5; close_toast "$nid" ) &
+
+  if [[ $save == 1 ]]; then
+    mkdir -p -m 700 "$RUN"
+    chmod 700 "$RUN"
+    local fifo writer
+    fifo=$(mktemp -u "$RUN/save.XXXXXXXX")
+    mkfifo -m 600 "$fifo"
+    trap 'rm -f -- "$fifo"' EXIT
+    omarchy-launch-floating-terminal-with-presentation "$BIN/bw-save-login --password-fifo $fifo" &
+    # The writer blocks until bw-save-login opens the FIFO; give up after 5 minutes.
+    ( printf '%s\n' "$pass" >"$fifo" ) &
+    writer=$!
+    for _ in $(seq 300); do kill -0 "$writer" 2>/dev/null || break; sleep 1; done
+    kill "$writer" 2>/dev/null || true
+  fi
+  pass=""
+  wait "$timer" 2>/dev/null || true
+}
+
+mode=popup save=0
+case "${1:-}" in
+  --direct) mode=direct; shift ;;
+  --stdin) mode=stdin; shift; [[ ${1:-} == --save ]] && { save=1; shift; } ;;
+  --worker) mode=worker; shift; [[ ${1:-} == --save ]] && { save=1; shift; } ;;
+  -h|--help) sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "") ;;
+  *) mode=direct ;;   # passgen options without --direct: the old CLI
+esac
+
+case $mode in
+  popup)
+    if omarchy-shell shell summon "$PLUGIN" '{}' 2>/dev/null | grep -qx ok; then exit 0; fi
+    echo "passgen-copy: popup unavailable (shell not running or $PLUGIN not enabled); copying directly" >&2
+    pass=$("$BIN/passgen" -q) || fail "passgen failed (see: passgen --stats)"
+    copy_and_confirm 0
+    ;;
+  direct)
+    pass=$("$BIN/passgen" -q "$@") || fail "passgen failed (see: passgen --stats)"
+    copy_and_confirm 0
+    ;;
+  stdin)
+    # Read the passphrase, then hand it on a pipe to a detached worker so the caller
+    # (the popup's Process) can exit or be unloaded without cutting the clear timer.
+    IFS= read -r pass || [[ -n ${pass:-} ]] || fail "no passphrase on stdin"
+    if [[ $save == 1 ]]; then
+      printf '%s\n' "$pass" | setsid -f "$SELF" --worker --save >/dev/null 2>&1
+    else
+      printf '%s\n' "$pass" | setsid -f "$SELF" --worker >/dev/null 2>&1
+    fi
+    pass=""
+    ;;
+  worker)
+    IFS= read -r pass || [[ -n ${pass:-} ]] || fail "no passphrase on stdin"
+    exec </dev/null
+    copy_and_confirm "$save"
+    ;;
+esac

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""passgen: passphrases from the whole SCOWL size-95 English list, built to be
+read off the screen and typed.
+
+  passgen [-n WORDS] [--case random|lower|cap|mixed] [--shifted] [--sep CHAR]
+          [--suffix STR] [--min-bits B] [-q] [--json] [--stats]
+
+Default: 5 words, a random non-empty set of them Capitalised, and each gap gets
+one separator drawn from 13 options every site accepts: none, 0-9, "-", ".".
+The bits printed are computed from the list and sets actually in use.
+
+  -n, --words N     word count (default 5)
+  --case random     (default) each word Capitalised with probability 1/2, never
+                    all lowercase: one of the 2^n - 1 non-empty patterns,
+                    log2(2^n - 1) bits in total
+  --case lower      all lowercase
+  --case cap        each word lowercase or Capitalised, all-lowercase allowed (+1 bit/word)
+  --case mixed      each word lowercase, Capitalised or UPPER (+1.58 bits/word)
+  --shifted         add "_" to the separator list (the one shifted symbol sites
+                    broadly accept)
+  --sep CHAR        one fixed separator for every gap ("none", "space" or a
+                    character); a fixed separator adds 0 bits
+  --suffix STR      append STR for a site rule (capital, digit, symbol);
+                    counted as 0 bits
+  --min-bits B      refuse to print a passphrase under B bits (default 100)
+  -q, --quiet       no entropy line on stderr
+  --json            print stats as JSON to stderr instead of the text line
+  --stats           print the stats only, no passphrase
+  --serve           helper for the popup: read word counts (1-50) on stdin, answer
+                    one JSON line each on stdout; list verified once; no floor,
+                    answers carry "weak": true under --min-bits
+  --boundaries      after the passphrase, print a second line with the word
+                    lengths (comma-separated), for a display that marks word edges
+
+The passphrase goes to stdout and nowhere else. Entropy is computed from the
+list actually loaded, assuming the attacker knows the list and the method.
+With "none" in the separator list two different word sequences can give the
+same string; measured on this list the loss is under 0.002 bits per
+passphrase with per-gap separators and under 0.04 bits with no separators at
+all, so it is reported but not subtracted.
+"""
+import argparse, hashlib, json, math, os, secrets, sys
+
+WORDLIST = os.path.expanduser('~/.local/share/passgen/words-scowl95-4-12.txt')
+PINNED_SHA256 = '7128b26291a067eb449143683c6433b95a93a235d3611aeda23fc52e2374f0f1'
+DEFAULT_SEPS = [''] + list('0123456789') + ['-', '.']   # characters picky sites still accept
+SHIFTED_SEPS = ['_']
+SHIFT_SYMBOLS = set('~!@#$%^&*()_+{}|:"<>?')            # need Shift on a US QWERTY board
+CASES = {'random': None, 'lower': ['lower'], 'cap': ['lower', 'cap'], 'mixed': ['lower', 'cap', 'upper']}
+CASE_KEYS = {'lower': 0, 'cap': 1, 'upper': 2}   # Shift once; UPPER = Caps Lock on + off
+
+
+def die(msg, code=2):
+    print(f'passgen: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def load_words(path=WORDLIST, pin=PINNED_SHA256):
+    try:
+        raw = open(path, 'rb').read()
+    except OSError as e:
+        die(f'cannot read wordlist {path}: {e.strerror}', 3)
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != pin:
+        die(f'wordlist {path} has sha256 {digest}, expected {pin}; refusing to run', 3)
+    words = raw.decode('ascii').split('\n')
+    if words and words[-1] == '':
+        words.pop()
+    if len(set(words)) != len(words) or not all(4 <= len(w) <= 12 and w.isascii() and w.isalpha() and w.islower() for w in words):
+        die(f'wordlist {path} has malformed or duplicate entries', 3)
+    return words, digest
+
+
+def char_keys(ch):
+    return 2 if ch.isupper() or ch in SHIFT_SYMBOLS else 1
+
+
+def sep_keys(s):
+    return 0 if s == '' else char_keys(s)
+
+
+def render(word, case):
+    return word if case == 'lower' else (word.capitalize() if case == 'cap' else word.upper())
+
+
+def separator_set(args):
+    if args.sep is not None:
+        s = {'none': '', 'space': ' '}.get(args.sep, args.sep)
+        if len(s) > 1 or (s and s.isalpha()):
+            die('--sep must be "none", "space" or one non-letter character')
+        return [s], True
+    return (DEFAULT_SEPS + SHIFTED_SEPS if args.shifted else DEFAULT_SEPS), False
+
+
+_MEAN_LEN = {}
+
+
+def mean_word_length(words):
+    key = id(words)
+    if key not in _MEAN_LEN:
+        _MEAN_LEN[key] = sum(map(len, words)) / len(words)
+    return _MEAN_LEN[key]
+
+
+def stats(words, digest, n, case, seps, fixed, suffix):
+    bits_word = math.log2(len(words))
+    if case == 'random':                       # uniform over the 2^n - 1 non-empty patterns
+        case_bits_total = math.log2(2 ** n - 1)
+        case_keys_total = n * 2 ** (n - 1) / (2 ** n - 1)   # expected capitalised words, one Shift each
+    else:
+        case_bits_total = n * math.log2(len(CASES[case]))
+        case_keys_total = n * sum(CASE_KEYS[c] for c in CASES[case]) / len(CASES[case])
+    bits_case = case_bits_total / n
+    bits_sep = 0.0 if fixed else math.log2(len(seps))
+    mean_len = mean_word_length(words)
+    mean_sep = sum(map(sep_keys, seps)) / len(seps)
+    suffix_keys = sum(char_keys(ch) for ch in suffix)
+    total = n * bits_word + case_bits_total + (n - 1) * bits_sep
+    keys = n * mean_len + case_keys_total + (n - 1) * mean_sep + suffix_keys
+    return {
+        'wordlist': os.path.basename(WORDLIST), 'sha256': digest, 'words_in_list': len(words),
+        'words': n, 'case': case, 'separators': len(seps), 'separator_fixed': fixed,
+        'bits_per_word': round(bits_word, 3), 'bits_case_per_word': round(bits_case, 3),
+        'bits_per_gap': round(bits_sep, 3), 'bits': round(total, 2),
+        'mean_keystrokes': round(keys, 1), 'bits_per_keystroke': round(total / keys, 3),
+        'suffix_bits': 0, 'none_collision_loss_bits_max': 0.04 if '' in seps else 0,
+    }
+
+
+def case_pattern(n, case):
+    if case == 'random':
+        bits = secrets.randbelow(2 ** n - 1) + 1          # 1 .. 2^n - 1: never all lowercase
+        return ['cap' if bits >> i & 1 else 'lower' for i in range(n)]
+    return [secrets.choice(CASES[case]) for _ in range(n)]
+
+
+def generate_parts(words, n, case, seps):
+    """[word, sep, word, sep, ..., word]"""
+    cases = case_pattern(n, case)
+    parts = [render(secrets.choice(words), cases[0])]
+    for i in range(1, n):
+        parts.append(secrets.choice(seps))
+        parts.append(render(secrets.choice(words), cases[i]))
+    return parts
+
+
+def generate(words, n, case, seps, suffix=''):
+    return ''.join(generate_parts(words, n, case, seps)) + suffix
+
+
+def min_words(words, digest, case, seps, fixed, suffix, min_bits, limit=40):
+    for n in range(1, limit + 1):
+        if stats(words, digest, n, case, seps, fixed, suffix)['bits'] >= min_bits:
+            return n
+    return None
+
+
+MAX_SERVE_WORDS = 50
+
+
+def serve(words, digest, a, seps, fixed, inp=None, out=None):
+    """Helper mode for the popup: the list is loaded and verified once; each stdin
+    line is a word count (1-50), each answer one JSON line on stdout with the
+    passphrase, its word lengths and stats. No floor here: the caller shows weak
+    counts as weak. Ends at EOF. Nothing is logged."""
+    inp = inp or sys.stdin
+    out = out or sys.stdout
+    floor = min_words(words, digest, a.case, seps, fixed, a.suffix, a.min_bits)
+    cache = {}
+    for line in inp:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            n = int(line)
+            if not 1 <= n <= MAX_SERVE_WORDS:
+                raise ValueError
+        except ValueError:
+            out.write(json.dumps({'error': 'word count must be 1-%d' % MAX_SERVE_WORDS}) + '\n'); out.flush()
+            continue
+        if n not in cache:
+            cache[n] = stats(words, digest, n, a.case, seps, fixed, a.suffix)
+        st = cache[n]
+        parts = generate_parts(words, n, a.case, seps)
+        out.write(json.dumps({
+            'words': n, 'passphrase': ''.join(parts) + a.suffix, 'lengths': [len(w) for w in parts[0::2]],
+            'bits': st['bits'], 'mean_keystrokes': st['mean_keystrokes'], 'bits_per_keystroke': st['bits_per_keystroke'],
+            'min_bits': a.min_bits, 'min_words': floor, 'weak': st['bits'] < a.min_bits,
+        }) + '\n')
+        out.flush()
+        parts = None
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='passgen', add_help=False)
+    p.add_argument('-n', '--words', type=int, default=5)
+    p.add_argument('--case', choices=list(CASES), default='random')
+    p.add_argument('--shifted', action='store_true')
+    p.add_argument('--sep')
+    p.add_argument('--suffix', default='')
+    p.add_argument('--min-bits', type=float, default=100.0)
+    p.add_argument('-q', '--quiet', action='store_true')
+    p.add_argument('--json', action='store_true')
+    p.add_argument('--stats', action='store_true')
+    p.add_argument('--boundaries', action='store_true')
+    p.add_argument('--serve', action='store_true')
+    p.add_argument('-h', '--help', action='store_true')
+    a = p.parse_args(argv)
+    if a.help:
+        print(__doc__.strip()); return 0
+    if not 1 <= a.words <= 40:
+        die('--words must be between 1 and 40')
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in a.suffix):
+        die('--suffix must be printable ASCII without spaces')
+    words, digest = load_words()
+    seps, fixed = separator_set(a)
+    if a.serve:
+        return serve(words, digest, a, seps, fixed)
+    st = stats(words, digest, a.words, a.case, seps, fixed, a.suffix)
+    st['min_bits'] = a.min_bits
+    st['min_words'] = min_words(words, digest, a.case, seps, fixed, a.suffix, a.min_bits)
+    if not a.quiet or a.stats:
+        if a.json:
+            print(json.dumps(st), file=sys.stderr)
+        else:
+            print(f"passgen: {st['words_in_list']} words (sha256 ok), {st['words']} words x "
+                  f"{st['bits_per_word'] + st['bits_case_per_word']:.2f} bits + {st['words'] - 1} gaps x {st['bits_per_gap']:.2f} bits "
+                  f"= {st['bits']:.1f} bits, about {st['mean_keystrokes']:.0f} keystrokes, "
+                  f"{st['bits_per_keystroke']:.2f} bits/keystroke", file=sys.stderr)
+    if a.stats:
+        return 0
+    if st['bits'] < a.min_bits:
+        die(f"{st['bits']:.1f} bits is under --min-bits {a.min_bits:g}; add words or pass --min-bits 0", 4)
+    parts = generate_parts(words, a.words, a.case, seps)
+    out = ''.join(parts) + a.suffix + '\n'
+    if a.boundaries:                      # second line: word lengths, for a display that marks word edges
+        out += ','.join(str(len(w)) for w in parts[0::2]) + '\n'
+    sys.stdout.write(out)
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
