@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.clipboard",
+  "name": "My Clipboard",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "The stock clipboard manager, loaded from the installed Omarchy, with a capture guard: copies made while a guarded window (Bitwarden by default) is focused, or offered with the password-manager hint, are never read or recorded",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Clipboard.qml"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.clipboard"
+  }
+}
