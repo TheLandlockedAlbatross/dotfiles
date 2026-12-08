@@ -33,7 +33,10 @@ VALID_WHAT="sleep|idle|shutdown|handle-power-key|handle-suspend-key|handle-hiber
 notify() { # glyph headline [body] [notify-send opts...]
   local glyph="$1" headline="$2" body="${3:-}"
   if command -v omarchy-notification-send >/dev/null 2>&1; then
-    omarchy-notification-send "$@"
+    # Omarchy 4.5 syntax: glyph is -g, options come before headline and body.
+    shift 2
+    [[ $# -gt 0 && ${1:-} != -* ]] && shift
+    omarchy-notification-send -g "$glyph" "$@" "$headline" "$body"
   elif command -v notify-send >/dev/null 2>&1; then
     shift 2
     [[ $# -gt 0 && ${1:-} != -* ]] && shift
