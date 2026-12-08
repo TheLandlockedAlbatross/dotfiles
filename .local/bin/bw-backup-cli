@@ -26,8 +26,8 @@ if [[ -z "$password" ]]; then
   exit 1
 fi
 
-export BW_MASTER_PW="$password"
-session=$(bw unlock --passwordenv BW_MASTER_PW --raw 2>/dev/null)
+# The password reaches bw through the environment of that one process, never argv.
+session=$(BW_MASTER_PW="$password" bw unlock --passwordenv BW_MASTER_PW --raw 2>/dev/null)
 if [[ -z "$session" ]]; then
   gum style --foreground 1 "Failed to unlock vault. Wrong password?"
   gum confirm "Close?" --default=yes --affirmative="OK" --negative="" || true
@@ -44,14 +44,18 @@ mkdir -p "$BACKUP_DIR/$email"
 timestamp="$(date +%Y%m%d)_$(date +%s)"
 outfile="$BACKUP_DIR/$email/bw-export_${timestamp}.json"
 
-# Note: bw export only accepts password as CLI arg (visible in ps briefly).
-# This is a known bw CLI limitation — no --passwordenv/--passwordfile support.
-if bw export --format encrypted_json --password "$password" --output "$outfile" &>/dev/null; then
+# bw export only takes --password on its command line, which any local user can
+# read in /proc. A node preload moves it from the environment into argv after
+# start instead (~/.local/share/bw-tools/export-password-from-env.cjs).
+BW_JS=$(readlink -f "$(command -v bw)")
+PRELOAD="$HOME/.local/share/bw-tools/export-password-from-env.cjs"
+if BW_EXPORT_PASSWORD="$password" node --require "$PRELOAD" "$BW_JS" export --format encrypted_json --output "$outfile" &>/dev/null; then
+  chmod 600 "$outfile"
   gum style --foreground 2 --bold "Backup saved:" "$outfile"
 else
   gum style --foreground 1 "Export failed."
 fi
 
-unset BW_MASTER_PW
+unset password
 bw lock &>/dev/null
 gum confirm "Close?" --default=yes --affirmative="OK" --negative="" || true

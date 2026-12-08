@@ -126,8 +126,34 @@ def select_vault() -> Path:
     return vault_path
 
 
+USAGE = """usage: bw-vault-decrypt [--show-secrets] [--search TEXT] [BACKUP.json]
+  Secrets (passwords, TOTP seeds, notes, card numbers and codes, identity numbers)
+  are hidden unless --show-secrets is given. --search limits the listing to items
+  whose name contains TEXT, so one secret can be shown without the rest."""
+
+
+def parse_args(argv: list[str]) -> tuple[Path | None, bool, str]:
+    path, show, search = None, False, ""
+    it = iter(argv)
+    for a in it:
+        if a in ("-s", "--show-secrets"):
+            show = True
+        elif a == "--search":
+            search = next(it, "")
+        elif a.startswith("--search="):
+            search = a.split("=", 1)[1]
+        elif a in ("-h", "--help"):
+            print(USAGE); sys.exit(0)
+        elif a.startswith("-"):
+            sys.exit(USAGE)
+        else:
+            path = Path(a)
+    return path, show, search
+
+
 def main():
-    vault_path = Path(sys.argv[1]) if len(sys.argv) > 1 else select_vault()
+    arg_path, show_secrets, search = parse_args(sys.argv[1:])
+    vault_path = arg_path or select_vault()
 
     data = json.loads(vault_path.read_text())
 
@@ -228,10 +254,21 @@ def main():
 
         entries.append(entry)
 
-    display_entries(email, entries)
+    if search:
+        entries = [e for e in entries if search.lower() in (e.get("name") or "").lower()]
+    display_entries(email, entries, show_secrets)
+    if not show_secrets:
+        print("\nSecrets are hidden. Show them with --show-secrets (add --search NAME for one item).")
 
 
-def display_entries(email: str, entries: list[dict]) -> None:
+HIDDEN = "(hidden)"
+SECRET_IDENTITY_KEYS = {"ssn", "passportNumber", "licenseNumber"}
+
+
+def display_entries(email: str, entries: list[dict], show_secrets: bool = False) -> None:
+    def secret(v: str) -> str:
+        return v if show_secrets else HIDDEN
+
     entries.sort(key=lambda e: (e.get("folder", ""), e["name"].lower()))
     type_names = {1: "Login", 2: "Note", 3: "Card", 4: "Identity"}
     current_folder = None
@@ -253,9 +290,9 @@ def display_entries(email: str, entries: list[dict]) -> None:
         if e.get("username"):
             print(f"    User: {e['username']}")
         if e.get("password"):
-            print(f"    Pass: {e['password']}")
+            print(f"    Pass: {secret(e['password'])}")
         if e.get("totp"):
-            print(f"    TOTP: {e['totp']}")
+            print(f"    TOTP: {secret(e['totp'])}")
         for uri in e.get("uris", []):
             if uri:
                 print(f"    URI:  {uri}")
@@ -263,20 +300,22 @@ def display_entries(email: str, entries: list[dict]) -> None:
             preview = e["notes"][:80].replace("\n", " ")
             if len(e["notes"]) > 80:
                 preview += "..."
+            if not show_secrets:
+                preview = f"({len(e['notes'])} chars, hidden)"
             print(f"    Note: {preview}")
         if "card" in e:
             c = e["card"]
             if c.get("number"):
-                print(f"    Card: {c['number']}")
+                print(f"    Card: {c['number'] if show_secrets else '**** ' + c['number'][-4:]}")
             if c.get("holder"):
                 print(f"    Name: {c['holder']}")
             if c.get("expMonth") or c.get("expYear"):
                 print(f"    Exp:  {c.get('expMonth','??')}/{c.get('expYear','??')}")
             if c.get("code"):
-                print(f"    CVV:  {c['code']}")
+                print(f"    CVV:  {secret(c['code'])}")
         if "identity" in e:
             for k, v in e["identity"].items():
-                print(f"    {k}: {v}")
+                print(f"    {k}: {secret(v) if k in SECRET_IDENTITY_KEYS else v}")
 
 
 if __name__ == "__main__":
