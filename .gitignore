@@ -38,6 +38,8 @@
 # omarchy 4 shell bar plugins (VPN + poll rate ports)
 !.config/omarchy/plugins/
 !.config/omarchy/plugins/**
+.config/omarchy/plugins/**/__pycache__/
+.config/omarchy/plugins/**/*.pyc
 .config/omarchy/hooks/*.sample
 !.config/hypr/
 !.config/hypr/*.conf
