@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""bw-session: the one Bitwarden CLI session file for this login.
+
+  bw-session unlock     ask for the master password (never on argv) and keep the
+                        session key in $XDG_RUNTIME_DIR/bw/session (dir 0700, file 0600)
+  bw-session status     unauthenticated | locked | unlocked (no account details)
+  bw-session lock [-q]  lock the CLI, shred the session file, shred staged bwagent
+                        credentials (runtime dir and the legacy /tmp/bwagent)
+  bw-session path       print the session file path
+
+Readers (bwagent, bw-save-login) use read_session() rules: the file must be a
+regular file owned by this user with no group/other bits, in a 0700 directory
+owned by this user. The legacy /tmp/bw_session is migrated once, then shredded.
+"""
+import getpass, glob, json, os, stat, subprocess, sys
+
+UID = os.getuid()
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{UID}'
+DIR = os.path.join(RUNTIME, 'bw')
+SESSION = os.path.join(DIR, 'session')
+LEGACY = '/tmp/bw_session'
+CRED_DIRS = [os.path.join(RUNTIME, 'bwagent'), '/tmp/bwagent']
+
+
+def die(msg, code=2):
+    print(f'bw-session: {msg}', file=sys.stderr); sys.exit(code)
+
+
+def private_dir(path):
+    """Create or check a directory that only this user can enter."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != UID:
+        die(f'{path} is not a directory owned by you; refusing')
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+    return path
+
+
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def private_file_ok(path):
+    st = os.lstat(path)
+    return stat.S_ISREG(st.st_mode) and st.st_uid == UID and not (st.st_mode & 0o077)
+
+
+def shred(path):
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != UID:
+            return
+        with open(path, 'r+b') as f:
+            f.write(os.urandom(max(st.st_size, 1))); f.flush(); os.fsync(f.fileno())
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def write_private(path, data):
+    private_dir(os.path.dirname(path))
+    tmp = f'{path}.{os.getpid()}.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def migrate_legacy():
+    """Move a legacy /tmp/bw_session into the runtime dir (only if it is ours)."""
+    try:
+        st = os.lstat(LEGACY)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != UID:
+        return False
+    if not os.path.exists(SESSION):
+        key = read_text(LEGACY).strip()
+        if key:
+            write_private(SESSION, key + '\n')
+    shred(LEGACY)
+    return True
+
+
+def read_session():
+    """Session key or None. Refuses a file anyone else could read."""
+    migrate_legacy()
+    if not os.path.exists(SESSION):
+        return None
+    private_dir(DIR)
+    if not private_file_ok(SESSION):
+        die(f'{SESSION} is readable by others or not yours; run: bw-session lock, then bw-session unlock')
+    return read_text(SESSION).strip() or None
+
+
+def bw(args, session=None, stdin=None, extra_env=None):
+    env = dict(os.environ)
+    env.pop('BW_SESSION', None)
+    if session:
+        env['BW_SESSION'] = session
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(['bw', *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
+
+
+def status(session=None):
+    r = bw(['status'], session)
+    try:
+        return json.loads(r.stdout or '{}').get('status') or 'unavailable'
+    except json.JSONDecodeError:
+        return 'unavailable'
+
+
+def unlock(prompt='Bitwarden master password: '):
+    """Unlock with a typed master password; returns the session key (not stored)."""
+    pw = getpass.getpass(prompt)
+    if not pw:
+        return None
+    r = bw(['unlock', '--passwordenv', 'BW_UNLOCK_PW', '--raw'], extra_env={'BW_UNLOCK_PW': pw})
+    del pw
+    key = r.stdout.strip()
+    return key if r.returncode == 0 and key else None
+
+
+def cmd_unlock():
+    s = read_session()
+    if s and status(s) == 'unlocked':
+        print('already unlocked'); return 0
+    st = status()
+    if st == 'unauthenticated':
+        die('not logged in; run: bw login (interactive), then bw-session unlock')
+    if not sys.stdin.isatty():
+        die('needs a terminal for the master password')
+    key = unlock()
+    if not key:
+        die('unlock failed (wrong password?)', 1)
+    write_private(SESSION, key + '\n')
+    print(f'unlocked; session key in {SESSION} (0600) until bw-session lock or logout')
+    return 0
+
+
+def cmd_lock(quiet=False):
+    s = None
+    try:
+        s = read_session()
+    except SystemExit:
+        pass
+    bw(['lock'], s)
+    for d in CRED_DIRS:
+        for p in glob.glob(os.path.join(d, '*.cred')):
+            shred(p)
+    shred(SESSION)
+    shred(LEGACY)
+    if not quiet:
+        print('Bitwarden CLI locked; session file and staged credentials shredded')
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else 'status'
+    if cmd == 'unlock':
+        return cmd_unlock()
+    if cmd == 'lock':
+        return cmd_lock(quiet='-q' in a or '--quiet' in a)
+    if cmd == 'status':
+        print(status(read_session())); return 0
+    if cmd == 'path':
+        print(SESSION); return 0
+    print(__doc__.strip()); return 0 if cmd in ('-h', '--help', 'help') else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

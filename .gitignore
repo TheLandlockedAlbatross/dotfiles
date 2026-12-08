@@ -180,6 +180,11 @@
 !.local/bin/bw-backup-menu
 !.local/bin/bw-backup-watcher
 !.local/bin/bw-vault-decrypt
+!.local/bin/bw-session
+!.local/bin/bw-save-login
+!.local/share/bw-tools/
+!.local/share/bw-tools/export-password-from-env.cjs
+!.local/share/bw-tools/test_bw_tools.py
 !.local/bin/seal
 !.local/bin/fontget
 !.local/bin/unseal
