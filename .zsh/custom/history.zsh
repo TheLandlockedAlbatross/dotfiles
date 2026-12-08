@@ -11,7 +11,7 @@
 #       local:  use ./.zsh_history if it exists and cwd != HOME, else ~/.zsh_history
 #       global: always ~/.zsh_history
 #
-# `h help` lists the h subcommands (swap/back: read-only switch to the history files found in a
+# `h help` lists the h subcommands (swap/back: switch to the history files found in a
 # directory, remove to delete entries, file for status; each has a single-letter alias);
 # `hh` creates local history files for every installed shell and switches HISTFILE for real.
 # Ctrl+R fzf-searches the same merged shell-tagged view (zsh-only in shell mode), read-only:
@@ -94,7 +94,7 @@ _h_files() {
         note=""
         [[ "${sh}" == "zsh" ]] && note="this shell"
         if [[ -n "${_h_swap_over[${sh}]:-}" || ( "${sh}" == "zsh" && ${_h_swap_pushed:-0} -gt 0 ) ]]; then
-            note+="${note:+; }swapped read-only: 'h back' returns"
+            note+="${note:+; }swapped: 'h back' returns"
         elif [[ -n "${_h_pin[${sh}]:-}" ]]; then
             note+="${note:+; }pinned by hh"
         fi
@@ -105,12 +105,12 @@ _h_files() {
     return 0
 }
 
-# h swap/back: read-only switch of the history files h looks at. Arguments: none (every history
+# h swap/back: switch the history files this shell writes and h looks at. Arguments: none (every history
 # file in cwd), directories (every history file there), files (shell inferred from the name) or
 # explicit shell:path specs. This shell's own file is loaded with fc -p, which pushes the current
-# history list onto zsh's history stack and loads the target with SAVEHIST=0, so nothing is
-# written to any history file while swapped (not even by SHARE_HISTORY); fc -P restores the
-# previous list untouched. The other shells' files only change the merged view. Ignores
+# history list onto zsh's history stack and loads the target with the same HISTSIZE/SAVEHIST, so
+# each command typed while swapped is appended to the target at once (INC_APPEND_HISTORY);
+# fc -P restores the previous list and file. The other shells' files only change the merged view. Ignores
 # HISTORY_SCOPE: an explicit swap wins.
 _h_swap_targets() {   # fills the caller's _h_want assoc (shell -> absolute path) from swap args
     local arg sh path dir
@@ -159,7 +159,7 @@ _h_swap() {
     for sh in "${_h_shells[@]}"; do
         [[ -n "${_h_want[${sh}]:-}" ]] || continue
         if [[ "${sh}" == "zsh" ]]; then
-            fc -p "${_h_want[zsh]}" "${HISTSIZE}" 0
+            fc -p "${_h_want[zsh]}" "${HISTSIZE}" "${SAVEHIST}"
             record="1${record#0}"
             _h_swap_pushed=$(( ${_h_swap_pushed:-0} + 1 ))
         else
@@ -167,7 +167,7 @@ _h_swap() {
         fi
     done
     _h_swap_stack+=("${record}")
-    echo "Swapped (read-only: commands typed now are saved nowhere; 'h back' returns):"
+    echo "Swapped (commands typed now are saved to the zsh file below at once; 'h back' returns):"
     _h_files
 }
 
@@ -297,9 +297,9 @@ USAGE:
     h [number] b             run that history entry in background
     h r|remove <n> [<n>...]  delete entries (numbers as shown by h) from their history files
     h s|swap [target ...]    switch to every history file found in cwd (or in the given
-                             directories / the given files), read-only: nothing is written
-                             to any history file until you swap back
-    h b|back                 undo the last swap (commands typed while swapped are discarded)
+                             directories / the given files); new commands go to the
+                             swapped zsh file immediately
+    h b|back                 undo the last swap (back to the previous file)
     h f|file                 list each shell's current history file (and swap/pin status)
     h h|help | -h | --help   show this help message
 
@@ -309,8 +309,8 @@ agnostic = read-only merged view across zsh/bash/fish via hist-merge; shell = zs
 Notes:
     Delete several entries in one h remove call: the numbers shift after a deletion.
     h remove edits the files only; running shells may keep deleted entries in memory.
-    h swap is the read-only counterpart of hh (which creates local history files for every
-    installed shell and switches HISTFILE for real). Swap targets: .zsh_history,
+    h swap is the temporary counterpart of hh (which creates local history files for every
+    installed shell and switches HISTFILE until hh in ~). Swap targets: .zsh_history,
     .bash_history, .fish_history in a directory, or files named like that, or shell:path.
     The subcommand words and letters are reserved; to search one literally: h '(swap)'
 
@@ -373,7 +373,7 @@ hh_func() {
         cat <<EOF
 Create ./.<shell>_history for every installed shell (zsh/bash/fish), seeded with that shell's
 current history, and switch this shell's HISTFILE to ./.zsh_history for real. Run in \$HOME to
-switch back to the global files. h swap is the read-only counterpart.
+switch back to the global files. h swap is the temporary counterpart.
 Usage: hh [-y|-h]
 
 Options:
