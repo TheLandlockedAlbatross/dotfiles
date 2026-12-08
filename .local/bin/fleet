@@ -19,7 +19,9 @@
 #   fleet move <name>                              move a live chat into the calling pilot's fleet (no interruption)
 #   fleet stop <name>                              quit the chat and close its tab
 #   fleet disband <fleet>                          stop every chat in a fleet and remove its workspace
-#   fleet attach                                   look at them: opens the fleet session's own UI
+#   fleet attach [<name>]                          look at them: opens the fleet session's own UI (on that chat's tab)
+#   fleet open <name>                              show a chat: focus its tab, raise the fleet UI window or open one
+#   fleet notify <name> <title> [body]             desktop notification from a chat; clicking it runs `fleet open <name>`
 #   fleet down                                     stop every chat and the fleet server
 #   fleet herdr <args...>                          any herdr command against the fleet session
 #
@@ -210,6 +212,57 @@ spawn() {
         | jq -r --arg f "$fleet" 'if .error then "fleet: \(.error.code): \(.error.message)" else "started \(.result.agent.name // "agent") in \(.result.agent.pane_id // "pane") (fleet \($f))" end'
 }
 
+# Point the fleet server at chat $1: its workspace, then its tab. Attached
+# clients follow the server's focus, so `herdr session attach` lands there.
+focus_chat() {
+    local info tab ws
+    info=$(h agent get "$1" 2>/dev/null) || { echo "fleet: no chat named $1" >&2; return 1; }
+    tab=$(jq -r '.result.agent.tab_id // empty' <<<"$info")
+    ws=$(jq -r '.result.agent.workspace_id // empty' <<<"$info")
+    [[ -n $tab ]] || { echo "fleet: no chat named $1" >&2; return 1; }
+    h workspace focus "$ws" >/dev/null 2>&1 || true
+    h tab focus "$tab" >/dev/null
+}
+
+# Hyprland window address of a terminal already attached to this session, or nothing.
+attached_window() {
+    local pid p addrs
+    addrs=$(hyprctl -j clients 2>/dev/null | jq -r '.[] | "\(.pid) \(.address)"') || return 0
+    for pid in $(pgrep -f -x "herdr session attach $SESSION|/usr/bin/herdr session attach $SESSION|herdr --session $SESSION"); do
+        p=$pid
+        while (( p > 1 )); do
+            a=$(awk -v p="$p" '$1==p {print $2; exit}' <<<"$addrs")
+            [[ -n $a ]] && { echo "$a"; return 0; }
+            p=$(awk '/^PPid:/ {print $2}' "/proc/$p/status" 2>/dev/null || echo 1)
+        done
+    done
+}
+
+# The click action of `fleet notify`: the human asked to see chat $1, so a
+# window may take focus here (and only here).
+open_chat() {
+    local name=${1:?name} addr
+    up
+    focus_chat "$name" || exit 1
+    addr=$(attached_window)
+    if [[ -n $addr ]]; then
+        hyprctl dispatch focuswindow "address:$addr" >/dev/null
+    elif [[ -n ${FLEET_OPEN_DRY:-} ]]; then
+        echo "would open: omarchy-launch-terminal fleet attach $name"
+    else
+        setsid -f omarchy-launch-terminal "$0" attach "$name" >/dev/null 2>&1 </dev/null
+    fi
+    echo "opened $name${addr:+ (raised $addr)}"
+}
+
+# Notification titled with the chat's name; clicking it opens that chat.
+# Never takes focus itself. Prints the notification id.
+notify_chat() {
+    local name=${1:?name} title=${2:?title} body=${3:-}
+    omarchy-notification-send --app-name "fleet: $name" -g 󰚩 -t 0 -p \
+        "$name: $title" "$body" --exec "$0" open "$name"
+}
+
 # Move live chat $1 into the calling pilot's fleet as its own tab; the
 # process keeps running. A second argument must name that same fleet.
 move() {
@@ -360,7 +413,9 @@ case "${1:-}" in
         h tab close "$tab" 2>&1 | say '"stopped"'
         ;;
     disband) shift; disband "$@" ;;
-    attach) up; exec herdr session attach "$SESSION" ;;
+    attach) up; [[ -n ${2:-} ]] && { focus_chat "$2" || true; }; exec herdr session attach "$SESSION" ;;
+    open) open_chat "${2:?name}" ;;
+    notify) shift; notify_chat "$@" ;;
     down) h server stop >/dev/null 2>&1 || true; echo "fleet stopped" ;;
     herdr) shift; up; h "$@" ;;
     *) awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"; exit 2 ;;
