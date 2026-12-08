@@ -61,6 +61,11 @@ play = [
 	{ run = 'xdg-open %s1',          desc = "Play", for = "linux", orphan = true },
 	{ run = "mediainfo %s1; echo 'Press enter to exit'; read _", block = true, desc = "Show media info", for = "unix" },
 ]
+# Draw on an image with Satty (Shift+O in yazi lists it; Enter still opens the default viewer).
+# The result is saved beside the original as NAME-marked.png.
+annotate = [
+	{ run = 'f=%s1; satty -f "$f" -o "${f%.*}-marked.png"', desc = "Annotate (satty)", for = "unix", orphan = true },
+]
 
 [open]
 rules = [
@@ -70,7 +75,7 @@ rules = [
 	{ mime = "text/*", use = [ "edit", "reveal" ] },
 	# Image — route through xdg-open so ~/.config/mimeapps.list owns image
 	# opening (xcf -> gimp, etc.); the "open" opener is xdg-open on Linux.
-	{ mime = "image/*", use = [ "open", "reveal" ] },
+	{ mime = "image/*", use = [ "open", "annotate", "reveal" ] },
 	# Media
 	{ mime = "{audio,video}/*", use = [ "play", "reveal" ] },
 	# Archive
