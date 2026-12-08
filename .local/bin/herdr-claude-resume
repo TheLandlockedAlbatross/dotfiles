@@ -105,7 +105,12 @@ restore() {
         if ! why=$(shell_in_front "$sock" "$pane"); then
             echo "skip  $pane  $name: $why"; skip=$((skip + 1)); continue
         fi
-        local cmd="cd -- $(printf '%q' "$cwd") && claude --resume $(printf '%q' "$sid")"
+        # Pilots resume on the claude.ai login with Remote Control (pilot-rc
+        # knows which panes are pilots); every other chat keeps plain `claude`.
+        local launch="claude --resume $(printf '%q' "$sid")" pcmd=""
+        command -v pilot-rc >/dev/null && pcmd=$(pilot-rc resume-cmd "$sock" "$pane" "$sid" "$name" 2>/dev/null) || pcmd=""
+        [[ -n $pcmd ]] && launch=$pcmd
+        local cmd="cd -- $(printf '%q' "$cwd") && $launch"
         hs "$sock" pane run "$pane" "$cmd" >/dev/null
         sent+=("$sock"$'\x1f'"$pane"$'\x1f'"$name"$'\x1f'"$cmd")
     done <"$MAP"

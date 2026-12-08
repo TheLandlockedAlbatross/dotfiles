@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep pilot Claude chats on Remote Control (pilot-rc ensure)
+ConditionPathExists=%h/.local/bin/pilot-rc
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/pilot-rc ensure --quiet
+TimeoutStartSec=20min
+Nice=10
