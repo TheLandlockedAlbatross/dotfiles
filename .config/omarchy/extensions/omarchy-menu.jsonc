@@ -54,5 +54,21 @@
   // System > Chat sudo: opens the tla.sudo bar widget's attached panel
   // (running Claude Code chats, arm/re-arm/disarm; arming asks via polkit).
   // Shown only where chat-sudo is installed.
-  "system.chat-sudo": {"icon":"\uf023","label":"Chat sudo","aliases":["sudo","chat-sudo","csudo"],"description":"Give a Claude Code chat root for a while, or take it back","when":"command -v chat-sudo","action":"omarchy-shell tla.sudo open"}
+  "system.chat-sudo": {"icon":"\uf023","label":"Chat sudo","aliases":["sudo","chat-sudo","csudo"],"description":"Give a Claude Code chat root for a while, or take it back","when":"command -v chat-sudo","action":"omarchy-shell tla.sudo open"},
+
+  // Passwords: Bitwarden in place of the stock 1Password rows (Super+Shift+Slash opens this).
+  // passgen-copy: passphrase to the clipboard for 45 s, never in clipboard history.
+  "install.service.1password": {"when":"false"},
+  "remove.service.1password": {"when":"false"},
+  "passwords": {"icon":"󰟵","label":"Passwords","aliases":["passwords","bitwarden","passgen"]},
+  "passwords.open": {"icon":"󰟵","label":"Open Bitwarden","action":"omarchy-launch-or-focus ^Bitwarden$ 'uwsm-app -- bitwarden-desktop'"},
+  "passwords.generate": {"icon":"󰌋","label":"Generate passphrase","description":"Popup: preview, 1-50 words, Copy for 45 s (not kept in history) or Save to Bitwarden (Super+Ctrl+Slash)","action":"passgen-copy"},
+  "passwords.unlock": {"icon":"󰌾","label":"Unlock Bitwarden CLI","description":"Session for bwagent and Save to Bitwarden, kept in XDG_RUNTIME_DIR until locked","action":"omarchy-launch-floating-terminal-with-presentation bw-session unlock"},
+  "passwords.lock": {"icon":"","label":"Lock Bitwarden CLI","description":"Also shreds staged bwagent credentials; runs on every screen lock","action":"bw-session lock -q && notify-send -a Bitwarden 'Bitwarden CLI locked'"},
+  "passwords.backup-cli": {"icon":"󰁯","label":"Offline backup (CLI export)","action":"omarchy-launch-floating-terminal-with-presentation bw-backup-cli"},
+  "passwords.backup-gui": {"icon":"󰁯","label":"Offline backup (desktop app data)","action":"omarchy-launch-floating-terminal-with-presentation bw-backup-gui"},
+  "passwords.decrypt": {"icon":"󰈡","label":"View an offline backup","description":"Secrets hidden unless asked for","action":"omarchy-launch-floating-terminal-with-presentation bw-vault-decrypt"},
+
+  // System > Lock goes through lock-screen so Bitwarden CLI locks with the screen.
+  "system.lock": {"action":"lock-screen"}
 }
