@@ -197,7 +197,17 @@ start_listener() {
   disown 2>/dev/null
 }
 
+# awww and the omarchy shell both draw on the background layer, and whichever
+# surface was created last covers the other. While awww owns the wallpaper the
+# shell's layer is hidden outright (tla.background reads the same state files
+# at startup, so a shell restart keeps it hidden).
+shell_external() {
+  omarchy-shell -q background setExternal "$1" >/dev/null 2>&1
+}
+
 do_enable() {
+  shell_external true
+  pkill -f "background-span.sh watch" 2>/dev/null
   pkill -x swaybg 2>/dev/null
   pkill -x awww-daemon 2>/dev/null
   sleep 0.1
@@ -219,8 +229,7 @@ do_disable() {
   rm -f "$LOCK_MARK" "$ARRANGE_FILE"
   pkill -x awww-daemon 2>/dev/null
   sleep 0.1
-  # Painter honors the span toggle (stretch across all displays vs per-display
-  # fill); it also kills any leftover swaybg itself.
+  # Hands the wallpaper back to the shell (span or per display, as toggled).
   "$SCRIPT_DIR/background-span.sh" paint
 }
 
@@ -261,6 +270,7 @@ cmd_toggle() {
 cmd_lock() {
   rm -f "$STATE_FILE" "$CACHE_FILE" "$FRAME_DUR_FILE"
   touch "$LOCK_MARK"
+  shell_external true
   # Not stopped, restarted: the listener still has to hear about displays
   # coming and going, and there may not be one running at all if the feature
   # was off when the layout editor locked an arrangement.
@@ -284,8 +294,9 @@ cmd_paint_arrangement() {
 # without surfacing a notification.
 cmd_startup() {
   if [[ ! -f $STATE_FILE ]]; then
-    # Disabled mode: repaint over the autostart swaybg when span mode is on.
-    [[ -f ~/.local/state/background-span-on ]] && "$SCRIPT_DIR/background-span.sh" paint
+    # Disabled mode: the shell draws (it reads the span flag itself); this
+    # only clears anything awww-based left from a previous session.
+    "$SCRIPT_DIR/background-span.sh" paint
     return 0
   fi
   do_enable

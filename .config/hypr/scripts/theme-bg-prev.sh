@@ -43,6 +43,6 @@ else
   fi
 
   # v4: bg-set updates the link and notifies the shell background service;
-  # the background-span watcher picks the change up for spanned swaybg slices.
+  # the tla.background shell plugin spans it itself when span mode is on.
   omarchy-theme-bg-set "$NEW_BACKGROUND"
 fi
