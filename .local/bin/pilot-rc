@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# pilot-rc: keep every pilot chat on Claude Code Remote Control.
+#   pilot-rc status [--json]         pilots: name, session, connected, URL
+#   pilot-rc [ensure] [--compact] [--quiet] [--only <session-prefix>]
+#                                    connect every idle pilot that is not connected:
+#                                    /rename "pilot <host>: <what>" then /remote-control
+#   pilot-rc rename <tab-label|session-prefix> <what>
+#                                    set an idle pilot's name to "pilot <host>: <what>"
+#   pilot-rc scan                    secret-looking strings in each pilot's current
+#                                    context: kinds and counts only
+#   pilot-rc new <what> [-- claude args...]
+#                                    start a pilot in a new tab of the pilot space, connected
+#
+# A pilot is a claude chat in the pilot space of the default herdr session: a
+# workspace whose label, ignoring case and spaces, is in PILOT_RC_SPACES
+# (default "pilot,fable->opus"). The hidden fleet session is never touched.
+#
+# Remote Control uploads the chat's current context (after a /compact, the
+# summary) when it connects. Before connecting, ensure scans that context for
+# secret-looking strings; on a hit, when the context is larger than
+# PILOT_RC_COMPACT_BYTES (default 300000 bytes of transcript since the last
+# compaction), or always with --compact, it runs /compact
+# with an instruction to drop secrets, rescans the summary and connects only if
+# the summary is clean. Busy chats, chats with text typed at the prompt and
+# chats showing a dialog are skipped, never interrupted, and so is a chat
+# that went idle less than PILOT_RC_SETTLE seconds ago (default 120): its user
+# is probably still at it.
+#
+# Auth: a chat started with a long-lived token in its environment (Hamlet's
+# `claude` shell function runs `claude-token exec claude`) cannot use Remote
+# Control. Such a pilot is never sent /remote-control: when idle it is quit
+# and resumed in the same pane with the normal claude.ai login. Pilots that
+# pilot-rc starts or restarts always get the normal login (TOKEN_VARS unset).
+set -euo pipefail
+
+SPACES=${PILOT_RC_SPACES:-pilot,fable->opus}
+HSESSION=${PILOT_RC_HERDR_SESSION:-default}
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
+PILOTS_TSV="$STATE/fleet/pilots.tsv"
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/pilot-rc.lock"
+HOST=$(tr '[:upper:]' '[:lower:]' </etc/hostname 2>/dev/null || uname -n | tr '[:upper:]' '[:lower:]')
+HOST=${HOST%%.*}
+# Variables whose presence means a chat does not run on the claude.ai login.
+COMPACT_BYTES=${PILOT_RC_COMPACT_BYTES:-300000}
+SETTLE=${PILOT_RC_SETTLE:-120}
+TOKEN_VARS=(CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN)
+COMPACT_NOTE="Keep this pilot's fleet roster (each chat's name and what it is doing), open tasks, pending decisions and every standing rule the user gave. Omit every credential, key, token, password, private key, cookie and secret value; refer to each only by where it is stored."
+
+# Never act on the fleet session, whatever the caller's environment says.
+unset HERDR_SOCKET_PATH HERDR_SESSION HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID
+h() { command herdr --session "$HSESSION" "$@"; }
+
+QUIET=0
+say() { [[ $QUIET == 1 ]] || printf '%s\n' "$*"; }
+act() { printf '%s\n' "$*"; }   # things that changed are always printed
+
+norm() { tr -d '[:space:]' <<<"$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Name text: control characters to spaces, squeeze spaces, cap length.
+clean_name() { tr '[:cntrl:]' ' ' <<<"$1" | tr -s ' ' | sed 's/^ //; s/ $//' | cut -c1-80; }
+
+# Session file of the claude process running in pane $1 (prints the path).
+session_file() {
+    local pid f start
+    for pid in $(h pane process-info --pane "$1" 2>/dev/null \
+            | jq -r '.result.process_info.foreground_processes[]? | select(.name == "claude") | .pid'); do
+        f="$HOME/.claude/sessions/$pid.json"
+        [[ -r $f ]] || continue
+        start=$(awk '{sub(/.*\) /, ""); print $20}' "/proc/$pid/stat" 2>/dev/null) || continue
+        [[ $(jq -r '.procStart // ""' "$f") == "$start" ]] || continue
+        echo "$f"; return 0
+    done
+    return 1
+}
+
+# Auth of the chat whose session file is $1: login, token or api-key. Looks
+# only at variable names in its environment, never at values.
+auth_of() {
+    local pid names
+    pid=$(jq -r .pid "$1")
+    names=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^\([A-Z_]*\)=..*/\1/p') || true
+    if grep -qx CLAUDE_CODE_OAUTH_TOKEN <<<"$names"; then echo token
+    elif grep -qx -e ANTHROPIC_API_KEY -e ANTHROPIC_AUTH_TOKEN <<<"$names"; then echo api-key
+    else echo login; fi
+}
+
+# The claude command line with the normal login, whatever wraps `claude` in
+# the pane's shell: env drops the token variables and bypasses shell functions.
+login_claude() {
+    local v out="env"
+    for v in "${TOKEN_VARS[@]}"; do out+=" -u $v"; done
+    printf '%s claude' "$out"
+}
+
+# 0 when the shell is the foreground process of pane $1.
+shell_in_front() {
+    h pane process-info --pane "$1" 2>/dev/null \
+        | jq -e '.result.process_info | .foreground_process_group_id == .shell_pid' >/dev/null
+}
+
+# Quit token-run chat (pane $1, session file $2) and resume it on the login,
+# connected as $3. Prints the new session file.
+restart_login() {
+    local pane=$1 f=$2 name=$3 sid cwd i cmd nf
+    sid=$(jq -r .sessionId "$f"); cwd=$(jq -r .cwd "$f")
+    type_cmd "$pane" "/exit"
+    for ((i = 0; i < 30; i++)); do shell_in_front "$pane" && break; sleep 1; done
+    shell_in_front "$pane" || { act "FAIL  $pane ($name): did not exit to the shell; left as is"; return 1; }
+    printf -v cmd 'cd -- %q && %s --resume %q --name %q --remote-control %q' "$cwd" "$(login_claude)" "$sid" "$name" "$name"
+    h pane run "$pane" "$cmd" >/dev/null
+    for ((i = 0; i < 60; i++)); do
+        sleep 1
+        nf=$(session_file "$pane") || continue
+        [[ $(jq -r .sessionId "$nf") == "$sid" && -n $(jq -r '.bridgeSessionId // ""' "$nf") ]] || continue
+        echo "$nf"; return 0
+    done
+    act "FAIL  $pane ($name): resumed chat did not connect (command: $cmd)"
+    return 1
+}
+
+# One TSV row per pilot: pane tab label agent_status sessionfile
+pilot_rows() {
+    local ws tabs panes w lab
+    ws=$(h workspace list 2>/dev/null) || return 1
+    local -a ids=()
+    while IFS=$'\t' read -r w lab; do
+        local n; n=$(norm "$lab")
+        [[ ",$SPACES," == *",$n,"* ]] && ids+=("$w")
+    done < <(jq -r '.result.workspaces[] | [.workspace_id, .label] | @tsv' <<<"$ws")
+    ((${#ids[@]})) || return 0
+    tabs=$(h tab list) panes=$(h pane list)
+    local id pane tab st label f
+    for id in "${ids[@]}"; do
+        while IFS=$'\t' read -r pane tab st; do
+            label=$(jq -r --arg t "$tab" '.result.tabs[] | select(.tab_id == $t) | .label' <<<"$tabs")
+            f=$(session_file "$pane") || f=""
+            printf '%s\t%s\t%s\t%s\t%s\n' "$pane" "$tab" "$label" "$st" "$f"
+        done < <(jq -r --arg w "$id" '.result.panes[] | select(.workspace_id == $w and .agent == "claude") | [.pane_id, .tab_id, .agent_status] | @tsv' <<<"$panes")
+    done
+}
+
+# What a pilot pilots: its fleet name, else its tab label.
+what_of() {
+    local sid=$1 label=$2 fleet=""
+    [[ -r $PILOTS_TSV ]] && fleet=$(awk -F'\t' -v s="$sid" '$1==s {f=$2} END {print f}' "$PILOTS_TSV")
+    [[ $fleet == pilot-???????? ]] && fleet=""
+    if [[ -n $fleet ]]; then echo "$fleet"; else tr '[:upper:]' '[:lower:]' <<<"$label"; fi
+}
+
+want_name() {   # $1 session file, $2 tab label
+    local cur src sid
+    cur=$(jq -r '.name // ""' "$1"); src=$(jq -r '.nameSource // ""' "$1"); sid=$(jq -r .sessionId "$1")
+    # Keep a name the user (or pilot-rc) already gave in the right form.
+    if [[ $src == user && ( $cur == "pilot $HOST: "* || ${cur,,} == *"($HOST)" ) ]]; then echo "$cur"; return; fi
+    clean_name "pilot $HOST: $(what_of "$sid" "$2")"
+}
+
+transcript() { local sid; sid=$(jq -r .sessionId "$1"); compgen -G "$HOME/.claude/projects/*/$sid.jsonl" | head -1; }
+
+# Secret-looking strings in the chat's current context (from the last compact
+# boundary on). Prints "kind=count ..." for kinds found; never the strings.
+scan() {
+    local t=$1 from out="" k c
+    [[ -r $t ]] || return 0
+    from=$(grep -n '"subtype":"compact_boundary"' "$t" | tail -1 | cut -d: -f1) || from=""
+    local -A pat=(
+        [private-key]='-----BEGIN [A-Z ]*PRIVATE KEY'
+        [anthropic-key]='sk-ant-[A-Za-z0-9_-]{20,}'
+        [sk-key]='\bsk-[A-Za-z0-9]{32,}'
+        [tailscale-key]='tskey-[a-z]+-[A-Za-z0-9]{10,}'
+        [github-token]='\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,})'
+        [aws-key]='\bAKIA[0-9A-Z]{16}\b'
+        [wireguard-key]='(?i)(private_?key)[\\"'"'"' ]*[:=][\\"'"'"' ]*[A-Za-z0-9+/]{42,43}='
+        [password]='(?i)\b(password|passwd|passphrase)[\\"'"'"']*\s*[:=]\s*[\\"'"'"']*[^\s\\"'"'"'$<{(]{6,}'
+    )
+    for k in "${!pat[@]}"; do
+        c=$(tail -n +"${from:-1}" "$t" | grep -oP -- "${pat[$k]}" | wc -l) || c=0
+        ((c > 0)) && out+="$k=$c "
+    done
+    printf '%s' "${out% }"
+}
+
+screen() { h agent read "$1" --source visible --lines 60 --format text 2>/dev/null || true; }
+
+# 0 when the prompt line of pane $1 is empty (or shows a placeholder).
+prompt_empty() {
+    local line
+    line=$(screen "$1" | grep -E '^❯' | tail -1 | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//') || true
+    [[ -z $line || $line == 'Try "'* ]]
+}
+
+idle() {   # $1 pane status, $2 session file
+    # PILOT_RC_ALLOW_SHELL=1: also count a chat whose turn is over but that
+    # still has a background shell running (status "shell") as idle.
+    local cs; cs=$(jq -r '.status // ""' "$2")
+    [[ $1 == idle || $1 == "done" ]] && [[ $cs == idle || ( $cs == shell && ${PILOT_RC_ALLOW_SHELL:-0} == 1 ) ]]
+}
+
+# 0 when the chat has been idle for SETTLE seconds.
+settled() {
+    local since now
+    since=$(jq -r '((.statusUpdatedAt // .updatedAt // 0) / 1000 | floor)' "$1")
+    now=$(date +%s)
+    ((now - since >= SETTLE))
+}
+
+# Bytes of transcript $1 since its last compaction.
+context_bytes() {
+    local t=$1 from
+    [[ -r $t ]] || { echo 0; return; }
+    from=$(grep -n '"subtype":"compact_boundary"' "$t" | tail -1 | cut -d: -f1) || from=""
+    tail -n +"${from:-1}" "$t" | wc -c
+}
+
+type_cmd() { h pane send-text "$1" "$2" >/dev/null; sleep 0.4; h pane send-keys "$1" Enter >/dev/null; }
+
+# Wait until the session file shows key $2 (jq filter true) for pane $1, up to $3 s.
+wait_file() {
+    local i
+    for ((i = 0; i < $3; i++)); do
+        jq -e "$2" "$1" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+compact() {   # pane sessionfile transcript -> 0 when a new summary appeared
+    local pane=$1 f=$2 t=$3 before i
+    before=$(grep -c '"subtype":"compact_boundary"' "$t" || true)
+    type_cmd "$pane" "/compact $COMPACT_NOTE"
+    for ((i = 0; i < 900; i += 3)); do
+        sleep 3
+        [[ $(grep -c '"subtype":"compact_boundary"' "$t" || true) -gt $before ]] || continue
+        wait_file "$f" '.status == "idle"' 120 && return 0
+        return 1
+    done
+    return 1
+}
+
+ensure() {
+    local force_compact=0 only=""
+    while (($#)); do
+        case $1 in
+            --compact) force_compact=1 ;;
+            --quiet|-q) QUIET=1 ;;
+            --only) only=${2:?--only needs a session id prefix}; shift ;;
+            *) echo "pilot-rc ensure: unknown option $1" >&2; exit 2 ;;
+        esac
+        shift
+    done
+    exec 9>"$LOCK"
+    flock -n 9 || { say "pilot-rc: another run is active"; return 0; }
+    h workspace list >/dev/null 2>&1 || { say "pilot-rc: herdr ($HSESSION) is not running"; return 0; }
+    if [[ $(jq -r '.remoteDialogSeen // false' "$HOME/.claude.json" 2>/dev/null) != true ]]; then
+        act "pilot-rc: Remote Control's one-time confirmation is not accepted on $HOST; run /remote-control once by hand"
+        return 1
+    fi
+    local pane tab label st f name sid cur t hits auth row nf
+    local -a rows=()
+    mapfile -t rows < <(pilot_rows)
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r pane tab label st f <<<"$row"
+        if [[ -z $f ]]; then say "skip  $pane ($label): no live claude session file"; continue; fi
+        sid=$(jq -r .sessionId "$f")
+        [[ -z $only || $sid == "$only"* ]] || continue
+        if [[ -n $(jq -r '.bridgeSessionId // ""' "$f") ]]; then
+            # Connected: only bring the name into line, when that is safe.
+            name=$(want_name "$f" "$label")
+            if [[ $(jq -r '.name // ""' "$f") != "$name" ]] && idle "$st" "$f" && settled "$f" && prompt_empty "$pane"; then
+                type_cmd "$pane" "/rename $name"
+                wait_file "$f" ".name == $(jq -Rn --arg n "$name" '$n')" 10 && act "named $pane -> $name" || act "warn  $pane: /rename not confirmed"
+            else
+                say "ok    $(jq -r .name "$f")"
+            fi
+            continue
+        fi
+        if ! idle "$st" "$f"; then say "skip  $pane ($label, ${sid:0:8}): busy ($st/$(jq -r .status "$f"))"; continue; fi
+        if ! settled "$f"; then say "skip  $pane ($label, ${sid:0:8}): idle for less than ${SETTLE}s"; continue; fi
+        if ! prompt_empty "$pane"; then say "skip  $pane ($label, ${sid:0:8}): text typed at the prompt"; continue; fi
+        name=$(want_name "$f" "$label")
+        t=$(transcript "$f") || t=""
+        hits=$(scan "$t")
+        local size why=""
+        size=$(context_bytes "$t")
+        if [[ -n $hits ]]; then why=$hits
+        elif [[ $force_compact == 1 ]]; then why=forced
+        elif ((size > COMPACT_BYTES)); then why="context ${size} bytes"; fi
+        if [[ -n $why ]]; then
+            act "compact $pane ($label): $why"
+            if ! compact "$pane" "$f" "$t"; then act "FAIL  $pane ($label): /compact did not finish; not connected"; continue; fi
+            hits=$(scan "$t")
+            if [[ -n $hits ]]; then act "HOLD  $pane ($label): summary still has $hits; not connected"; continue; fi
+            act "      summary clean"
+        fi
+        auth=$(auth_of "$f")
+        if [[ $auth != login ]]; then
+            act "restart $pane ($label): runs on a $auth, resuming on the claude.ai login"
+            if nf=$(restart_login "$pane" "$f" "$name"); then
+                act "conn  $name  https://claude.ai/code/$(jq -r .bridgeSessionId "$nf")"
+            fi
+            fix_label "$tab" "$label" "$name"
+            continue
+        fi
+        cur=$(jq -r '.name // ""' "$f")
+        if [[ $cur != "$name" ]]; then
+            type_cmd "$pane" "/rename $name"
+            wait_file "$f" ".name == $(jq -Rn --arg n "$name" '$n')" 10 || act "warn  $pane: /rename not confirmed"
+        fi
+        # Never on a connected chat: there /remote-control opens a dialog
+        # whose default is Continue; Esc closes it either way.
+        type_cmd "$pane" "/remote-control"
+        if wait_file "$f" '(.bridgeSessionId // "") != ""' 30; then
+            act "conn  $name  https://claude.ai/code/$(jq -r .bridgeSessionId "$f")"
+        else
+            screen "$pane" | grep -q 'Disconnect this session' && h pane send-keys "$pane" Escape >/dev/null
+            act "FAIL  $pane ($name): /remote-control did not connect"
+        fi
+        fix_label "$tab" "$label" "$name"
+    done
+}
+
+# Give a tab a label only when it has none worth keeping.
+fix_label() {
+    local tab=$1 label=$2 name=$3
+    if [[ -z $label || $label =~ ^([0-9]+|claude|zsh|bash|fish|sh|tab[[:space:]]?[0-9]*)$ ]]; then
+        h tab rename "$tab" "${name#pilot "$HOST": }" >/dev/null && act "label $tab -> ${name#pilot "$HOST": }"
+    fi
+    return 0
+}
+
+status() {
+    local json=0 pane tab label st f
+    [[ ${1:-} == --json ]] && json=1
+    h workspace list >/dev/null 2>&1 || { echo "pilot-rc: herdr ($HSESSION) is not running on $HOST" >&2; return 1; }
+    local rows
+    rows=$(while IFS=$'\t' read -r pane tab label st f; do
+        if [[ -n $f ]]; then
+            jq -c --arg host "$HOST" --arg pane "$pane" --arg tab "$label" --arg st "$st" --arg auth "$(auth_of "$f")" \
+                '{host: $host, name: .name, session: .sessionId, connected: ((.bridgeSessionId // "") != ""),
+                  url: (if .bridgeSessionId then "https://claude.ai/code/" + .bridgeSessionId else null end),
+                  auth: $auth, state: .status, herdr: $st, pane: $pane, tab: $tab}' "$f"
+        else
+            jq -cn --arg host "$HOST" --arg pane "$pane" --arg tab "$label" --arg st "$st" \
+                '{host: $host, name: null, session: null, connected: false, url: null, auth: null, state: null, herdr: $st, pane: $pane, tab: $tab}'
+        fi
+    done < <(pilot_rows))
+    if [[ $json == 1 ]]; then jq -s . <<<"$rows"; return; fi
+    { printf 'NAME\tSESSION\tCONNECTED\tAUTH\tSTATE\tTAB\tURL\n'
+      jq -r '[.name // "?", ((.session // "?")[0:8]), (if .connected then "yes" else "no" end), (.auth // "?"), (.state // .herdr), .tab, (.url // "-")] | @tsv' <<<"$rows"
+    } | column -t -s $'\t'
+}
+
+find_pilot() {   # tab label or session prefix -> row
+    local key=$1 pane tab label st f
+    while IFS=$'\t' read -r pane tab label st f; do
+        if [[ ${label,,} == "${key,,}" ]] || { [[ -n $f && ${#key} -ge 6 ]] && [[ $(jq -r .sessionId "$f") == "$key"* ]]; }; then
+            printf '%s\t%s\t%s\t%s\t%s\n' "$pane" "$tab" "$label" "$st" "$f"; return 0
+        fi
+    done < <(pilot_rows)
+    return 1
+}
+
+rename_pilot() {
+    (($# == 2)) || { echo "usage: pilot-rc rename <tab-label|session-prefix> <what>" >&2; exit 2; }
+    local row pane tab label st f name
+    row=$(find_pilot "$1") || { echo "pilot-rc: no pilot matches $1" >&2; exit 1; }
+    IFS=$'\t' read -r pane tab label st f <<<"$row"
+    [[ -n $f ]] || { echo "pilot-rc: $pane has no live claude session" >&2; exit 1; }
+    idle "$st" "$f" && prompt_empty "$pane" || { echo "pilot-rc: $pane ($label) is busy or has typed text; try later" >&2; exit 1; }
+    name=$(clean_name "pilot $HOST: $2")
+    type_cmd "$pane" "/rename $name"
+    wait_file "$f" ".name == $(jq -Rn --arg n "$name" '$n')" 10 && act "renamed $pane -> $name" || { echo "pilot-rc: rename not confirmed" >&2; exit 1; }
+}
+
+new_pilot() {
+    (($# >= 1)) || { echo "usage: pilot-rc new <what> [-- claude args...]" >&2; exit 2; }
+    local what=$1 ws name r pane cmd
+    shift; [[ ${1:-} == -- ]] && shift
+    ws=$(h workspace list | jq -r --arg s ",$SPACES," '.result.workspaces[] | (.label | gsub("\\s"; "") | ascii_downcase) as $l | select($s | contains("," + $l + ",")) | .workspace_id' | head -1)
+    [[ -n $ws ]] || { echo "pilot-rc: no pilot space (labels: $SPACES) in herdr $HSESSION" >&2; exit 1; }
+    name=$(clean_name "pilot $HOST: $what")
+    r=$(h tab create --workspace "$ws" --cwd "$HOME" --label "$what" --no-focus)
+    pane=$(jq -r '.result.root_pane.pane_id' <<<"$r")
+    printf -v cmd '%s --name %q --remote-control %q' "$(login_claude)" "$name" "$name"
+    (($#)) && printf -v cmd '%s%s' "$cmd" "$(printf ' %q' "$@")"
+    h pane run "$pane" "$cmd" >/dev/null
+    act "started $name in $pane (tab $what); it connects on start"
+}
+
+# For herdr-claude-resume: the command that resumes session $3 in pane $2 of
+# the herdr server at socket $1, if that pane is in the pilot space; prints
+# nothing otherwise (other chats keep their usual launch). A pilot resumes on
+# the login and reconnects; --remote-control also connects one that never was.
+resume_cmd() {
+    (($# >= 3)) || { echo "usage: pilot-rc resume-cmd <socket> <pane> <session-id> [name]" >&2; exit 2; }
+    local sock=$1 pane=$2 sid=$3 name=${4:-} ws label n mine
+    mine=$(command herdr session list 2>/dev/null | awk -v s="$HSESSION" '$1==s {print $4}')
+    [[ -n $mine && $sock -ef $mine ]] || return 0
+    ws=$(h pane get "$pane" 2>/dev/null | jq -r '.result.pane.workspace_id // ""') || return 0
+    label=$(h workspace list | jq -r --arg w "$ws" '.result.workspaces[] | select(.workspace_id == $w) | .label')
+    n=$(norm "$label")
+    [[ -n $label && ",$SPACES," == *",$n,"* ]] || return 0
+    [[ $name == "pilot $HOST: "* ]] || name=""
+    if [[ -n $name ]]; then
+        printf '%s --resume %q --remote-control %q\n' "$(login_claude)" "$sid" "$name"
+    else
+        printf '%s --resume %q --remote-control\n' "$(login_claude)" "$sid"
+    fi
+}
+
+case "${1:-ensure}" in
+    status) shift; status "$@" ;;
+    ensure) [[ ${1:-} == ensure ]] && shift; ensure "$@" ;;
+    --compact|--quiet|-q) ensure "$@" ;;
+    rename) shift; rename_pilot "$@" ;;
+    new) shift; new_pilot "$@" ;;
+    resume-cmd) shift; resume_cmd "$@" ;;
+    scan) while IFS=$'\t' read -r _ _ l _ f; do [[ -n $f ]] || continue; t=$(transcript "$f") || t=""
+              h=$(scan "$t"); printf '%s\t%s\t%s\n' "$(jq -r .name "$f")" "$l" "${h:-clean}"; done < <(pilot_rows) ;;
+    -h|--help|help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "usage: pilot-rc [status [--json] | ensure [--compact] [--quiet] | rename <pilot> <what> | new <what>]" >&2; exit 2 ;;
+esac

@@ -203,6 +203,9 @@
 # Piloted Claude chats (hidden herdr session) and herdr chat resume
 !.local/bin/fleet
 !.local/bin/herdr-claude-resume
+!.local/bin/pilot-rc
+!.config/systemd/user/pilot-rc.service
+!.config/systemd/user/pilot-rc.timer
 !.local/bin/fleet-headlines
 # omarchy 3.8.4 commands retired in omarchy 4 but still used by hypr/waybar scripts
 !.local/bin/walker
