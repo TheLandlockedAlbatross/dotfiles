@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.brief",
+  "name": "Clock with updates",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "The stock omarchy.clock, loaded from the installed Omarchy at runtime, with an Updates section grafted under its calendar from the provider files in ~/.local/state/omarchy/brief, and a quiet accent dot beside the clock while a no-brainer item is undismissed",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Clock with updates",
+    "description": "Date/time label with a calendar popup and an Updates feed",
+    "category": "Time",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  }
+}
