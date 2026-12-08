@@ -1,0 +1,21 @@
+{
+  "updates.title": "Updates",
+  "updates.dismissAll": "Dismiss all",
+  "updates.dismissAllTip": "Dismiss everything from %1",
+  "updates.dismiss": "Dismiss",
+  "updates.more": "Why it matters",
+  "updates.less": "Less",
+  "updates.why": "Why: %1",
+  "updates.openTip": "Open in browser (%1)",
+  "indicator.tip": {
+    "one": "%1 no-brainer update",
+    "other": "%1 no-brainer updates"
+  },
+  "updates.showMore": {
+    "one": "Show %1 more",
+    "other": "Show %1 more"
+  },
+  "updates.showLess": "Show less",
+  "updates.level.nobrainer": "no-brainer",
+  "updates.level.suggest": "suggested"
+}
