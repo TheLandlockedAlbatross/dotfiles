@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.passgen",
+  "name": "Passphrase",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "Passphrase popup for ~/.local/bin/passgen: preview, word count (wheel, -/+), Regenerate, Copy (45 s, not in clipboard history) and Save to Bitwarden. Opened by passgen-copy (Super+Ctrl+Slash, Passwords menu). Excluded from screen sharing by a layerrule on namespace tla-passgen.",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Passgen.qml"
+  }
+}

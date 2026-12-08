@@ -182,7 +182,16 @@
 !.local/bin/bw-vault-decrypt
 !.local/bin/bw-session
 !.local/bin/bw-save-login
+!.local/bin/passgen
+!.local/bin/passgen-copy
+!.local/bin/passgen-capture-check
 !.local/bin/lock-screen
+!.local/share/passgen/
+!.local/share/passgen/words-scowl95-4-12.txt
+!.local/share/passgen/SCOWL-Copyright.txt
+!.local/share/passgen/build-wordlist.sh
+!.local/share/passgen/test_passgen.py
+!.local/share/passgen/test_popup.py
 !.local/share/bw-tools/
 !.local/share/bw-tools/export-password-from-env.cjs
 !.local/share/bw-tools/test_bw_tools.py

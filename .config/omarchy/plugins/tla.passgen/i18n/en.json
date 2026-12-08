@@ -1,0 +1,21 @@
+{
+  "title": "Passphrase",
+  "stats": "%1 bits · %2 words · about %3 keystrokes",
+  "generating": "Generating…",
+  "error": "passgen failed: %1",
+  "warning": "Save it in Bitwarden before you use it. Copy keeps it on the clipboard for 45 s, out of clipboard history.",
+  "fewer": "Fewer words",
+  "more": "More words",
+  "words": {
+    "one": "%1 word",
+    "other": "%1 words"
+  },
+  "regenerate": "Regenerate",
+  "copy": "Copy",
+  "save": "Save to Bitwarden",
+  "hints": "Enter copy · R new · ↑↓ or +/- words (1-50) · wheel words · Esc close",
+  "weak": "· weak: under %1 bits",
+  "checking": "Checking that screen capture is blocked…",
+  "exposed": "Passphrase hidden: this popup is not blocked from screen sharing and screenshots (Hyprland layer rule for tla-passgen missing). Copy and Save still work.",
+  "checkError": "Passphrase hidden: could not check that screen capture is blocked. Copy and Save still work."
+}
