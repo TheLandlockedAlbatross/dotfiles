@@ -70,6 +70,10 @@ fzf_run() {
         # if bad command, by default echo and copy to clipboard
         _fzf_run_copy
     else
+        # cd/pushd into a picked file means its folder
+        if [[ "${run%% *}" == (cd|pushd) && ! -d "${res}" ]]; then
+            res="${res:h}"
+        fi
         echo "${run} \"${res}\""
         eval "${run} \"${res}\""
     fi
