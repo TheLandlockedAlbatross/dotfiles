@@ -182,6 +182,7 @@
 !.local/bin/bw-vault-decrypt
 !.local/bin/bw-session
 !.local/bin/bw-save-login
+!.local/bin/lock-screen
 !.local/share/bw-tools/
 !.local/share/bw-tools/export-password-from-env.cjs
 !.local/share/bw-tools/test_bw_tools.py

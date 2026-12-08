@@ -1,0 +1,48 @@
+#!/bin/bash
+# Point hyprlock's input-field at the active display, then lock.
+#
+# Writes ~/.local/state/hypr/lock-monitor.conf ($LOCK_MONITOR = <name>),
+# which hyprlock.conf sources, so the password box lands on the focused
+# monitor instead of all of them. Fallback order: focused monitor, then
+# the panel hosting workspaces 1-10 (workspace-map slot 0), then the
+# first connected monitor. An empty value leaves the box on every
+# monitor, which still locks fine.
+#
+#   lock-screen          write state file, exec omarchy-system-lock
+#   lock-screen --init   write state file only (run at login so a
+#                        hyprlock started by anything else still parses)
+
+STATE_DIR="$HOME/.local/state/hypr"
+CONF="$STATE_DIR/lock-monitor.conf"
+
+pick_monitor() {
+  local mon
+  mon=$(hyprctl monitors -j 2>/dev/null | jq -r '[.[] | select(.focused)][0].name // empty')
+  if [[ -z $mon ]]; then
+    mon=$("$HOME/.config/hypr/scripts/workspace-map.sh" slots 2>/dev/null |
+      awk '/^ws +1-10 /{print $NF; exit}')
+  fi
+  if [[ -z $mon ]]; then
+    mon=$(hyprctl monitors -j 2>/dev/null | jq -r '.[0].name // empty')
+  fi
+  printf '%s' "$mon"
+}
+
+mkdir -p "$STATE_DIR"
+printf '$LOCK_MONITOR = %s\n' "$(pick_monitor)" >"$CONF"
+
+[[ ${1-} == --init ]] && exit 0
+
+# Give idle local AI models' GPU memory back first: with the card full the lock
+# surfaces cannot be created and the desktop shell crashes. Jobs in progress
+# are not touched; never waits more than 4 seconds.
+[[ -x $HOME/.local/bin/gen ]] && timeout 4 "$HOME/.local/bin/gen" release >/dev/null 2>&1
+
+# Lock the Bitwarden CLI with the screen: bw lock, shred the session file and any
+# staged bwagent credentials. Backgrounded so the lock surface never waits on node.
+[[ -x $HOME/.local/bin/bw-session ]] && { setsid "$HOME/.local/bin/bw-session" lock -q >/dev/null 2>&1 & }
+
+# Manual lock: let omarchy-system-lock blank the displays 3s after locking.
+# Idle/suspend callers set OMARCHY_LOCK_ONLY=true and handle display-off
+# themselves.
+exec omarchy-system-lock
