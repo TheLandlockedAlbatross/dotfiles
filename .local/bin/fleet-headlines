@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""fleet-headlines <fleet> [--with-pilot]: one JSON line listing a fleet's chats with what each is doing now.
+
+With --with-pilot the line is {"host", "pilot", "chats"}: the pilot chat that runs the fleet
+is described the same way (used for a fleet followed from another machine).
+
+  [{"name": "math", "status": "working", "ctx": "23%", "headline": "Run the band 7 panel on alg-sys",
+    "elapsed": 412, "since": 3, "workers": [{"description": "...", "activity": "...", "elapsed": 61}]}, ...]
+
+The headline is the newest thing in the chat's transcript: the description of the
+tool call it is running, or the first line of what it last said (what it said, when it
+has subagents running, since their rows show the tool-level detail). elapsed is the
+length of the current turn in seconds, since the age of its last transcript write, and
+workers are the subagents it is running now. spinner is read off the chat's own screen:
+the verb Claude Code is showing, its colour, the turn's running time and token count. Read by the pilot
+footer (tla.recent/ctx-statusline.py), locally and over ssh for a fleet on another
+machine. Never starts the fleet server; prints [] when it is down.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+SESSION = os.environ.get("FLEET_SESSION", "fleet")
+MAXLEN = 110
+
+
+def herdr(*args, session=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+    out = subprocess.run(["herdr", "--session", session or SESSION, *args], capture_output=True, text=True, timeout=3, env=env).stdout
+    return json.loads(out).get("result", {})
+
+
+def clean(text):
+    for line in text.splitlines():
+        line = re.sub(r"[*_`#>]+", "", line).strip(" -\t")
+        if len(line) > 2:
+            line = re.sub(r"\s+", " ", line)
+            return line if len(line) <= MAXLEN else line[: MAXLEN - 1].rstrip() + "…"
+    return ""
+
+
+def of_tool(block):
+    name, inp = block.get("name", ""), block.get("input") or {}
+    if inp.get("description"):
+        return clean(str(inp["description"]))
+    for key in ("file_path", "path", "command", "pattern", "query", "url", "prompt", "skill"):
+        if inp.get(key):
+            val = str(inp[key])
+            if key in ("file_path", "path"):
+                val = os.path.basename(val)
+            return clean(f"{name} {val}")
+    return name
+
+
+def tail_lines(path, nbytes=400_000):
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - nbytes))
+        return f.read().decode("utf-8", "replace").splitlines()
+
+
+def stamp(row):
+    """Seconds since the epoch of a transcript row's timestamp, or None."""
+    t = row.get("timestamp")
+    if not t:
+        return None
+    try:
+        return datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def newest(lines, speech_only=False):
+    """The newest thing an assistant did in these transcript lines: (headline, last spoken line)."""
+    fallback = said = head = ""
+    for raw in reversed(lines):
+        if '"assistant"' not in raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if row.get("type") != "assistant":
+            continue
+        content = (row.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for block in reversed(content):
+            got = ""
+            if block.get("type") == "tool_use":
+                got = of_tool(block)
+                if not (block.get("input") or {}).get("description") and block.get("name") == "Bash":
+                    # A shell command without a description reads badly: prefer the
+                    # sentence said just before it, and keep the command as a last resort.
+                    fallback = fallback or got
+                    got = ""
+            elif block.get("type") == "text":
+                got = clean(block.get("text") or "")
+                said = said or got
+            head = head or got
+            if head and said:
+                return head, said
+    return head or fallback, said
+
+
+def turn_start(lines):
+    """When the chat's current turn began: the newest message typed or sent to it."""
+    for raw in reversed(lines):
+        if '"user"' not in raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+            continue
+        content = (row.get("message") or {}).get("content")
+        if isinstance(content, list) and any(b.get("type") == "tool_result" for b in content if isinstance(b, dict)):
+            continue
+        return stamp(row)
+    return None
+
+
+def workers(path, now):
+    """Subagents this chat is running now: [{description, activity, elapsed}]."""
+    out = []
+    for meta in sorted(glob.glob(os.path.join(path[: -len(".jsonl")], "subagents", "agent-*.meta.json"))):
+        log = meta[: -len(".meta.json")] + ".jsonl"
+        try:
+            with open(meta) as f:
+                m = json.load(f)
+            if m.get("finished") or now - os.path.getmtime(log) > 900:
+                continue
+            with open(log) as f:
+                began = stamp(json.loads(f.readline()))
+            activity, _ = newest(tail_lines(log, 60_000))
+        except (OSError, ValueError):
+            continue
+        out.append({"description": clean(m.get("description") or m.get("agentType") or "agent"),
+                    "activity": activity, "elapsed": int(now - began) if began else None})
+    return out
+
+
+def describe(session_id, working):
+    paths = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{session_id}.jsonl"))
+    if not paths:
+        return {}
+    path = max(paths, key=os.path.getmtime)
+    now = time.time()
+    try:
+        lines = tail_lines(path)
+    except OSError:
+        return {}
+    head, said = newest(lines)
+    crew = workers(path, now) if working else []
+    began = turn_start(lines)
+    return {"headline": (said or head) if crew else head, "workers": crew,
+            "elapsed": int(now - began) if began and working else None,
+            "since": int(now - os.path.getmtime(path))}
+
+
+SGR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SPIN = re.compile(r"^\W{1,3}\s*([A-Z][A-Za-zé'-]+)…\s*(?:\((.*)\))?\s*$")
+DONE = re.compile(r"^\W{1,3}\s*([A-Z][A-Za-zé'-]+) for ((?:\d+[hms]\s*)+)")
+
+
+def spinner(name, session=None):
+    """What the chat's own spinner line says now: the verb Claude Code shows while it works,
+    the colour it is shown in, the turn's running time and its token count."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+    try:
+        out = subprocess.run(["herdr", "--session", session or SESSION, "agent", "read", name, "--source", "visible",
+                              "--lines", "45", "--format", "ansi"], capture_output=True, text=True, timeout=2, env=env).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    for raw in reversed(out.replace("\r", "").splitlines()):
+        plain = SGR.sub("", raw).strip()
+        m = SPIN.match(plain)
+        if m:
+            meta = m.group(2) or ""
+            parts = [x.strip() for x in meta.split("·")]
+            tok = re.search(r"([\d.]+k?) tokens", meta)
+            rgb = re.search(r"38;2;(\d+);(\d+);(\d+)", raw)
+            return {"verb": m.group(1), "time": parts[0] if parts and re.match(r"\d", parts[0]) else "",
+                    "tokens": tok.group(1) if tok else "", "thinking": "think" in meta,
+                    "rgb": [int(x) for x in rgb.groups()] if rgb else None}
+        m = DONE.match(plain)
+        if m:
+            return {"verb": m.group(1), "time": m.group(2).strip(), "finished": True}
+    return {}
+
+
+def row_of(a, session=None):
+    sid = ((a.get("agent_session") or {}).get("value")) or ""
+    try:
+        info = describe(sid, a.get("agent_status") == "working") if sid else {}
+    except Exception:
+        info = {}
+    target = a.get("name") or a.get("pane_id") or ""
+    return {"name": a.get("name", ""), "status": a.get("agent_status", ""),
+            "ctx": (a.get("tokens") or {}).get("ctx", ""), "headline": info.get("headline", ""),
+            "elapsed": info.get("elapsed"), "since": info.get("since"), "workers": info.get("workers", []),
+            "spinner": spinner(target, session) if target else {}}
+
+
+def pilot_of(fleet):
+    """The pilot chat that runs this fleet, as a row like its chats', or None. The pilot
+    lives in the default herdr session; the registry maps its session id to the fleet."""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    sid = ""
+    try:
+        with open(os.path.join(state, "fleet", "pilots.tsv")) as f:
+            for line in f:
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) >= 2 and cols[1] == fleet:
+                    sid = cols[0]
+    except OSError:
+        return None
+    if not sid:
+        return None
+    name = ""
+    for path in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if d.get("sessionId") == sid and os.path.exists(f"/proc/{d.get('pid')}"):
+            name = d.get("name") or ""
+    try:
+        agents = herdr("agent", "list", session="default").get("agents", [])
+    except Exception:
+        agents = []
+    for a in agents:
+        if ((a.get("agent_session") or {}).get("value")) == sid:
+            row = row_of({**a, "name": a.get("pane_id", "")}, "default")
+            row["workers"] = []
+            row["name"] = name or "pilot"
+            return row
+    return {"name": name or "pilot", "status": "", "headline": "", "workers": [], "spinner": {}} if name else None
+
+
+def main():
+    args = [x for x in sys.argv[1:] if not x.startswith("--")]
+    with_pilot = "--with-pilot" in sys.argv
+    want = args[0] if args else ""
+    try:
+        spaces = {w["workspace_id"]: w.get("label", "") for w in herdr("workspace", "list").get("workspaces", [])}
+        agents = herdr("agent", "list").get("agents", [])
+    except Exception:
+        spaces, agents = {}, []
+    rows = [row_of(a) for a in agents if not want or spaces.get(a.get("workspace_id")) == want]
+    if with_pilot:
+        try:
+            pilot = pilot_of(want)
+        except Exception:
+            pilot = None
+        print(json.dumps({"host": os.uname().nodename, "pilot": pilot, "chats": rows}, ensure_ascii=False))
+    else:
+        print(json.dumps(rows, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
