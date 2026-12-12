@@ -190,6 +190,7 @@
 !.local/bin/passgen-copy
 !.local/bin/passgen-capture-check
 !.local/bin/lock-screen
+!.local/bin/rgchain
 !.local/share/passgen/
 !.local/share/passgen/words-scowl95-4-12.txt
 !.local/share/passgen/SCOWL-Copyright.txt
