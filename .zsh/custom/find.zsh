@@ -14,13 +14,15 @@ fi
 #   down (-d)     from a file or folder, descend through numbered subfolders until the numbers stop
 #   level (-l)    every numbered folder at a level (3 -> 3, 3.1, 3.111; 3.1 -> 3.1, 3.11, ...)
 # Each folder gives N files (-n) of one extension (-e), or by a rule (-x asc|desc|all, -X file).
+# -L N stops after N levels of travel from the start: N folders up (up, -l -u) or N levels of
+# numbered subfolders down (-d). The start is level 0; a level counts even if it gives no files.
 _findchain_help() {
     cat <<'EOF'
 findchain - collect files through numbered folders (1, 1.2, 2.10.3, ...)
 
-usage: findchain    [ext opts] [-n N] [-k] [-r] [-s sep | -0] [--] <file>
-       findchain -d [ext opts] [-n N] [-k] [-r] [-s sep | -0] [--] [file | folder]
-       findchain -l LEVEL [-u [-k]] [ext opts] [-n N] [-r] [-s sep | -0] [--] [folder ...]
+usage: findchain    [ext opts] [-n N] [-L N] [-k] [-r] [-s sep | -0] [--] <file>
+       findchain -d [ext opts] [-n N] [-L N] [-k] [-r] [-s sep | -0] [--] [file | folder]
+       findchain -l LEVEL [-u [-L N] [-k]] [ext opts] [-n N] [-r] [-s sep | -0] [--] [folder ...]
 ext opts: -e ext | -x asc | -x desc | -x all | -X orderfile
 
 UP (default). Start at <file>, which sits in numbered folders like
@@ -58,6 +60,15 @@ Which files a folder gives:
            starting file counts as one of its folder's N.
 
 Other options:
+  -L N     go at most N levels from the start (default: no limit). The
+           start is level 0, so -L 0 gives the start alone.
+           up: the file's folder plus at most N numbered folders above it
+           down: the start plus at most N levels of numbered subfolders
+           (-L 1: its direct numbered subfolders, and no deeper)
+           -l -u: at most N numbered folders above each match
+           A level counts whether or not its folder gives files, so -k
+           does not reach further. Not accepted with -l without -u,
+           where nothing is travelled.
   -k       don't stop at a numbered folder that gives no files: keep
            climbing (up, -l -u) or keep descending that branch (down)
   -u       with -l: also take from the numbered folders above each match,
@@ -79,7 +90,9 @@ examples:
   findchain -n 2 -s '\n' x.md             two per folder, one path per line
   findchain -k -e txt x.md                .txt files, skip folders with none
   findchain -0 x.md | xargs -0 cat        safe with any file names
+  findchain -L 1 Top/1.2/2.3/3.1/x.md     only 2.3/b.md and 3.1/x.md
   findchain -d Top/5                      5, 5.1, 5.1.1, 5.2, ... (any file)
+  findchain -d -L 1 Top/5                 5 and its direct subfolders 5/1, 5/2, ...
   findchain -d -x all 5.2/x.md            x.md, then every extension below
   findchain -d -X order.txt Top           per folder, the first of order.txt's
   findchain -l 3 -e txt                   1/2/3/b.txt 1/2/3.1/a.txt ... below .
@@ -128,15 +141,17 @@ _findchain_pick() {
     [[ -n $e ]] && reply=(${${(M)files:#*.$e}[1,max]})
 }
 
-# Down mode: every numbered subfolder of $1 in tree order, appended to findchain's $out
+# Down mode: every numbered subfolder of $1 in tree order, appended to findchain's $out.
+# $2 is the level of those subfolders below the start (1 for the first call), checked against -L.
 _findchain_down() {
     local c
+    (( $#o_L && $2 > lim )) && return
     for c in $1/*(N/); do
         [[ ${c:t} =~ $re ]] || continue
         _findchain_pick $c
         (( $#reply || $#o_k )) || continue
         out+=($reply)
-        _findchain_down $c
+        _findchain_down $c $(( $2 + 1 ))
     done
 }
 
@@ -159,16 +174,19 @@ findchain() {
     if (( ! $# )); then _findchain_help; return 0; fi
 
     local hint="findchain: run 'findchain --help' for how to use it"
-    local -a o_e o_n o_k o_r o_s o_0 o_l o_u o_d o_x o_X
-    zparseopts -D -F -K -- e:=o_e n:=o_n k=o_k r=o_r s:=o_s 0=o_0 l:=o_l u=o_u d=o_d x:=o_x X:=o_X \
+    local -a o_e o_n o_k o_r o_s o_0 o_l o_u o_d o_x o_X o_L
+    zparseopts -D -F -K -- e:=o_e n:=o_n k=o_k r=o_r s:=o_s 0=o_0 l:=o_l u=o_u d=o_d x:=o_x X:=o_X L:=o_L \
         || { print -u2 $hint; return 2 }
 
     local ext=${o_e[-1]#.} max=${o_n[-1]:-1} policy= re='^[0-9]+(\.[0-9]+)*$'
+    local lim=${o_L[-1]} up=0
     local -a order reply out
 
     # Checks shared by every mode
     [[ $ext != */* ]] || { _findchain_err "-e takes just an extension like md, without /"; return 2 }
     [[ $max == <1-> ]] || { _findchain_err "-n wants a whole number of 1 or more (got ${(q+)max})"; return 2 }
+    (( ! $#o_L )) || [[ $lim == <0-> ]] || { _findchain_err "-L wants a whole number of 0 or more (got ${(q+)lim})"; return 2 }
+    (( $#o_L && $#o_l && ! $#o_u )) && { _findchain_err "in level mode -L only applies with -u (it limits the climb above the matches)"; return 2 }
     (( $#o_s && $#o_0 )) && { _findchain_err "-s and -0 both set the separator; pick one"; return 2 }
     (( $#o_e && ($#o_x || $#o_X) )) && { _findchain_err "-e names one extension; -x/-X choose per folder; use one of them"; return 2 }
     (( $#o_x && $#o_X )) && { _findchain_err "-x and -X both choose the extension; pick one"; return 2 }
@@ -224,13 +242,19 @@ findchain() {
                 # and those before the next sibling (3, 3/x, 3.1, 3.11, 3.2).
                 bykey[${d//\//$'\1'}]=$d
                 if (( $#o_u )); then
-                    p=${d:h}
-                    while [[ ${p:t} =~ $re ]]; do
-                        [[ -n ${bykey[${p//\//$'\1'}]} ]] && break   # already climbed from here
-                        _findchain_pick $p
-                        (( $#reply || $#o_k )) || break
-                        bykey[${p//\//$'\1'}]=$p
+                    p=${d:h} up=0
+                    while [[ ${p:t} =~ $re ]] && (( ! $#o_L || up < lim )); do
+                        if [[ -n ${bykey[${p//\//$'\1'}]} ]]; then
+                            # Already climbed from here. Under -L that climb may have run out
+                            # of levels sooner than this one will, so carry on above it.
+                            (( $#o_L )) || break
+                        else
+                            _findchain_pick $p
+                            (( $#reply || $#o_k )) || break
+                            bykey[${p//\//$'\1'}]=$p
+                        fi
                         p=${p:h}
+                        (( ++up ))
                     done
                 fi
             done
@@ -250,17 +274,17 @@ findchain() {
             d=${f:a:h}
             _findchain_pick $d ${f:a}
             out=(${f:a} $reply)
-            [[ ${d:t} =~ $re ]] && _findchain_down $d
+            [[ ${d:t} =~ $re ]] && _findchain_down $d 1
         elif [[ -d $f ]]; then
             d=${f:a}
             if [[ ${d:t} =~ $re ]]; then
                 _findchain_pick $d
                 if (( $#reply || $#o_k )); then
                     out=($reply)
-                    _findchain_down $d
+                    _findchain_down $d 1
                 fi
             else
-                _findchain_down $d
+                _findchain_down $d 1
             fi
         else
             print -ru2 -- "findchain: no such file or folder: ${(q+)f}"; return 1
@@ -287,11 +311,12 @@ findchain() {
             _findchain_pick $d ${f:a}
             out=($reply $out)
             d=${d:h}
-            while [[ ${d:t} =~ $re ]]; do
+            while [[ ${d:t} =~ $re ]] && (( ! $#o_L || up < lim )); do
                 _findchain_pick $d
                 (( $#reply || $#o_k )) || break
                 out=($reply $out)
                 d=${d:h}
+                (( ++up ))
             done
         fi
     fi
