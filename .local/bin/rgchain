@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+r"""rgchain - chain search terms through ripgrep, narrowing the file set each step.
+
+    rgchain A B C
+
+finds every file containing A, searches only those for B, then only those for C,
+and prints the surviving matches one line each: the full path as a header, then
+the matching line trimmed to a window centred on the match so context is visible
+without wrapping the terminal.
+
+What gets printed is two independent choices:
+
+    -T last | all   whose matches to show, the final term's or every term's
+    -m N            matches per file per term, 0 for all (-A is 0 plus no total cap)
+
+Terms are regex, except that the bracket characters ( ) [ ] { } are literal, so
+`foo(bar` or `arr[0]` need no escaping. Backslash one to get its regex meaning
+back (`\(a|b\)`, `\[0-9\]`, `x\{2\}`), as in grep's basic regex. -r/--raw passes
+terms to ripgrep untouched, where brackets are regex and need `\(` to be literal.
+"""
+
+import argparse
+import base64
+import bisect
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.parse
+
+# Filenames are bytes on Linux, so a path need not be valid UTF-8. Carry such
+# bytes through as surrogates and let the streams write them back out verbatim.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="surrogateescape")
+    except (AttributeError, ValueError):   # not a real text stream
+        pass
+
+RG = shutil.which("rg")
+ARG_BATCH = 2000       # paths per rg invocation, well under ARG_MAX
+ELLIPSIS = "…"
+
+# One colour per chained term, cycling if there are more terms than colours.
+PALETTE = ["\033[1;31m", "\033[1;33m", "\033[1;35m",
+           "\033[1;36m", "\033[1;32m", "\033[1;34m"]
+
+
+class C:
+    """ANSI codes, blanked when colour is off."""
+    path = "\033[1;36m"
+    line = "\033[32m"
+    sep = "\033[2m"
+    dim = "\033[2m"
+    off = "\033[0m"
+    on = True
+
+    @classmethod
+    def disable(cls):
+        for k in ("path", "line", "sep", "dim", "off"):
+            setattr(cls, k, "")
+        cls.on = False
+
+
+def term_color(i):
+    return PALETTE[i % len(PALETTE)] if C.on else ""
+
+
+def die(msg, code=2):
+    print(f"rgchain: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+BRACKETS = "()[]{}"
+
+
+def soften(term):
+    """Swap the meaning of bracket chars: bare is literal, backslashed is regex."""
+    out, i = [], 0
+    while i < len(term):
+        ch = term[i]
+        if ch == "\\" and i + 1 < len(term):
+            nxt = term[i + 1]
+            out.append(nxt if nxt in BRACKETS else ch + nxt)
+            i += 2
+            continue
+        out.append("\\" + ch if ch in BRACKETS else ch)
+        i += 1
+    return "".join(out)
+
+
+def rg_flags(args):
+    """Search flags shared by every stage."""
+    f = ["--hidden"] if args.hidden else []
+    # Search every file under the roots. The only thing skipped is .git/, which
+    # is repository plumbing rather than content anyone means to search.
+    f += ["--no-ignore", "--glob", "!.git/"]
+    # Every file is text to us: binaries, PDFs, databases and the like are
+    # searched like any other file instead of being skipped or cut off at the
+    # first NUL. Without this, ripgrep treats binaries differently when walking
+    # a directory (stage one) than when given the path (later stages).
+    f.append("--text")
+    if args.fixed:
+        f.append("--fixed-strings")
+    if args.word:
+        f.append("--word-regexp")
+    if args.ignore_case:
+        f.append("--ignore-case")
+    elif args.case_sensitive:
+        f.append("--case-sensitive")
+    else:
+        f.append("--smart-case")
+    if not args.verbose:
+        f.append("--no-messages")
+    for g in args.glob:
+        f += ["--glob", g]
+    for t in args.type:
+        f += ["--type", t]
+    return f
+
+
+def batched(paths, n=ARG_BATCH):
+    for i in range(0, len(paths), n):
+        yield paths[i:i + n]
+
+
+def run_rg(argv):
+    p = subprocess.run([RG] + argv, capture_output=True)
+    if p.returncode not in (0, 1):  # 1 is "no matches", anything else is real
+        err = p.stderr.decode("utf-8", "replace").strip()
+        # An unparseable regex would otherwise look like "no files match".
+        if "regex parse error" in err or "error: " in err:
+            die(err.splitlines()[-1].strip() if err else
+                f"ripgrep exited {p.returncode}")
+        if err:
+            print(err, file=sys.stderr)
+    return p.stdout
+
+
+def narrow(term, targets, args, first):
+    """Return the subset of targets whose contents match term (a pattern)."""
+    argv_base = rg_flags(args) + ["--null", "--files-with-matches", "--regexp", term]
+    found = []
+    if first:
+        out = run_rg(argv_base + ["--"] + targets)
+        found = [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
+    else:
+        for chunk in batched(targets):
+            out = run_rg(argv_base + ["--"] + chunk)
+            found += [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
+    seen, uniq = set(), []
+    for p in found:
+        if p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return uniq
+
+
+def char_offsets(raw, offsets):
+    """Byte offsets into raw -> character offsets into its surrogateescape decode.
+
+    ripgrep reports byte offsets; they fall on character boundaries (or on a
+    single invalid byte, which decodes to one surrogate), so decoding the gaps
+    between sorted offsets counts characters exactly.
+    """
+    if raw.isascii():
+        return {o: o for o in offsets}
+    out, last, chars = {}, 0, 0
+    for o in sorted(set(offsets)):
+        chars += len(raw[last:o].decode("utf-8", "surrogateescape"))
+        out[o], last = chars, o
+    return out
+
+
+def collect_matches(term, paths, args):
+    """[(path, line_no, text, [(start, end)])] for term across paths.
+
+    text is the line decoded losslessly (invalid UTF-8 becomes surrogates) and
+    spans are character offsets into it, so they stay exact whatever the bytes.
+    A "line" is whatever ripgrep calls one: everything between two \n.
+    """
+    argv_base = rg_flags(args) + ["--json", "--regexp", term]
+    out = []
+    for chunk in batched(paths):
+        blob = run_rg(argv_base + ["--"] + chunk)
+        for raw in blob.splitlines():
+            if not raw.startswith(b'{"type":"match"'):
+                continue
+            try:
+                d = json.loads(raw)["data"]
+            except (ValueError, KeyError):
+                continue
+            path = d["path"].get("text")
+            if path is None:   # not valid UTF-8; keep the bytes recoverable
+                path = base64.b64decode(d["path"]["bytes"]).decode(
+                    "utf-8", "surrogateescape")
+            line = d["lines"].get("text")
+            raw_line = (line.encode("utf-8") if line is not None
+                        else base64.b64decode(d["lines"]["bytes"]))
+            text = raw_line.decode("utf-8", "surrogateescape")
+            for term_end in ("\n", "\r"):
+                if text.endswith(term_end):
+                    text = text[:-1]
+            subs = [(m["start"], m["end"]) for m in d["submatches"]]
+            cmap = char_offsets(raw_line, [o for se in subs for o in se])
+            spans = [(min(cmap[a], len(text)), min(cmap[b], len(text))) for a, b in subs]
+            out.append((path, d["line_number"], text, spans))
+    return out
+
+
+def gather(targets, args):
+    """Build {path: {line_no: (text, spans, need)}}.
+
+    Lines are picked from the matches of the terms in args.show, at most
+    args.max_per_file per term per file, so every printed file shows at least
+    one match of each shown term. spans are (start, end, term_index) for every
+    term on the line, all as ripgrep matched them; need is the set of shown
+    terms that picked the line, whose matches must stay visible when it's cut.
+    """
+    hits = [collect_matches(pat, targets, args) for pat in args.patterns]
+    spans_at, text_at = {}, {}
+    for ti, found in enumerate(hits):
+        for path, ln, text, spans in found:
+            text_at[path, ln] = text
+            spans_at.setdefault((path, ln), []).extend((a, b, ti) for a, b in spans)
+    lines, available, dropped = {}, 0, 0
+    for ti in args.show:
+        used = {}
+        for path, ln, _, _ in hits[ti]:
+            available += 1
+            n = used.get(path, 0)
+            if args.max_per_file and n >= args.max_per_file:
+                dropped += 1
+                continue
+            used[path] = n + 1
+            slot = lines.setdefault(path, {})
+            if ln not in slot:
+                slot[ln] = (text_at[path, ln], sorted(spans_at[path, ln]), set())
+            slot[ln][2].add(ti)
+    return lines, available, dropped
+
+
+def sanitize(text):
+    """Display form of a line: (shown, cmap, widths).
+
+    Tabs expand to 4-column stops; control, format (bidi overrides, zero-width),
+    separator and undecodable characters each become one visible placeholder so
+    nothing in the file can steer the terminal or reorder the line. cmap[i] is
+    where original character i starts in shown (len(text) + 1 entries) and
+    widths are terminal columns per shown character (2 for wide CJK and emoji,
+    0 for combining marks).
+    """
+    shown, cmap, widths, col = [], [], [], 0
+    for ch in text:
+        cmap.append(len(shown))
+        if ch == "\t":
+            n = 4 - col % 4
+            shown.extend(" " * n)
+            widths.extend([1] * n)
+            col += n
+            continue
+        cat = unicodedata.category(ch)
+        if cat == "Cs":                       # an undecodable byte
+            ch, w = "\ufffd", 1
+        elif cat[0] == "C" or cat in ("Zl", "Zp"):
+            ch, w = "·", 1
+        elif cat in ("Mn", "Me"):
+            w = 0
+        else:
+            w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        shown.append(ch)
+        widths.append(w)
+        col += w
+    cmap.append(len(shown))
+    return "".join(shown), cmap, widths
+
+
+def window(text, spans, need, width):
+    """Cut a line into snippets of at most width columns around its matches.
+
+    One snippet when the line fits. Otherwise one per needed term match that an
+    earlier snippet didn't already show, centred on it, so a long line (a
+    minified file, a binary, \r-only line ends) still shows every term it was
+    picked for. Returns [(snippet, spans, column)] with spans as character
+    offsets into the snippet, each match coloured as far as it is visible, and
+    column the 1-based character column of the match the snippet is about.
+    """
+    shown, cmap, widths = sanitize(text)
+    dspans = sorted((cmap[a], cmap[b], ti) for a, b, ti in spans)
+    pre = [0]
+    for w in widths:
+        pre.append(pre[-1] + w)
+
+    def cut(start, end, about):
+        lead = ELLIPSIS if start > 0 else ""
+        tail = ELLIPSIS if end < len(shown) else ""
+        shift = start - len(lead)
+        adj = [(max(a, start) - shift, min(b, end) - shift, ti)
+               for a, b, ti in dspans if a < end and b > start]
+        return lead + shown[start:end] + tail, adj, about + 1
+
+    focus = [sp for sp in dspans if sp[2] in need] or dspans
+    if pre[-1] <= width or not focus:
+        return [cut(0, len(shown), focus[0][0] if focus else 0)]
+    budget = max(1, width - 2)              # room for the two ellipses
+    out, shown_ranges, seen_terms = [], [], set()
+    for a, b, ti in focus:
+        if ti in seen_terms:
+            continue
+        seen_terms.add(ti)
+        if any(s <= a and b <= e for s, e in shown_ranges):
+            continue
+        mcols = pre[b] - pre[a]
+        if mcols >= budget:                 # the match alone overflows
+            start = a
+        else:
+            left = (budget - mcols) // 2
+            start = bisect.bisect_left(pre, pre[a] - left)
+        end = bisect.bisect_right(pre, pre[start] + budget) - 1
+        if end >= len(shown):               # ran out on the right, take more left
+            end = len(shown)
+            start = bisect.bisect_left(pre, pre[end] - budget)
+        end = max(end, min(len(shown), a + 1))
+        shown_ranges.append((start, end))
+        out.append(cut(start, end, a))
+    return out
+
+
+def ansi_mark(text, ti):
+    return term_color(ti) + text + C.off
+
+
+def html_mark(text, ti):
+    return f'<span class="t{ti % len(PALETTE)}">{text}</span>'
+
+
+def paint(snippet, spans, mark=ansi_mark, esc=str):
+    """Colour every character of every match in its term's colour.
+
+    Where matches of different terms overlap, the one starting first owns the
+    shared characters, so the visible text of each term is exactly what
+    ripgrep matched. mark wraps escaped text in a term's colour; esc escapes.
+    """
+    owner = [None] * len(snippet)
+    for a, b, ti in sorted(spans):
+        for i in range(max(0, a), min(b, len(snippet))):
+            if owner[i] is None:
+                owner[i] = ti
+    pieces, i = [], 0
+    while i < len(snippet):
+        j = i
+        while j < len(snippet) and owner[j] == owner[i]:
+            j += 1
+        chunk = esc(snippet[i:j])
+        pieces.append(chunk if owner[i] is None else mark(chunk, owner[i]))
+        i = j
+    return "".join(pieces)
+
+
+VIEW_MAX_FILE = 4 << 20     # embed files up to this size for the in-page viewer
+VIEW_MAX_TOTAL = 64 << 20   # and stop embedding once this much is in
+
+HTML_TAIL = r"""<div id="view"><div id="vhead"><a class="path" id="vpath"></a>
+<span class="dim">Esc closes · ctrl-click a link for the raw file</span>
+<button id="vclose">close</button></div><pre id="vbody"></pre></div>
+<script id="files" type="application/json">FILES_JSON</script>
+<script>
+const FILES = JSON.parse(document.getElementById("files").textContent);
+const view = document.getElementById("view"), vbody = document.getElementById("vbody");
+const vpath = document.getElementById("vpath");
+const esc = s => s.replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"})[c]);
+function show(a) {
+  const f = FILES[a.dataset.f];
+  vpath.textContent = f.path; vpath.href = a.href;
+  const hits = new Set(f.hits), want = +(a.dataset.ln || 0);
+  const w = String(f.lines.length).length;
+  vbody.innerHTML = f.lines.map((t, i) => {
+    const n = i + 1, cls = n === want ? "here" : hits.has(n) ? "hit" : "";
+    return `<div id="L${n}" class="${cls}"><span class="ln">${String(n).padStart(w)}</span>` +
+           `<span class="dim">:</span> ${esc(t)}</div>`;
+  }).join("");
+  view.classList.add("on");
+  const el = document.getElementById("L" + (want || f.hits[0] || 1));
+  if (el) el.scrollIntoView({block: "center"});
+}
+function hide() { view.classList.remove("on"); }
+document.addEventListener("click", e => {
+  const a = e.target.closest("a[data-f]");
+  if (!a || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault(); show(a);
+});
+document.getElementById("vclose").onclick = hide;
+document.addEventListener("keydown", e => { if (e.key === "Escape") hide(); });
+</script>
+</body></html>
+"""
+
+HTML_HEAD = """<!doctype html>
+<html><head><meta charset="utf-8"><title>rgchain {title}</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ background: #121212; color: #d0d0d0; margin: 16px;
+       font: 13px/1.45 ui-monospace, "JetBrains Mono", monospace; }}
+a {{ color: inherit; text-decoration: none; }}
+a:hover {{ text-decoration: underline; }}
+.dim {{ color: #808080; }}
+.path {{ color: #5fd7ff; font-weight: bold; display: block; margin-top: 1em; }}
+.ln {{ color: #5faf5f; }}
+pre {{ margin: 0; white-space: pre; }}
+#view {{ display: none; position: fixed; inset: 0; background: #121212;
+        flex-direction: column; }}
+#view.on {{ display: flex; }}
+#vhead {{ padding: 8px 16px; border-bottom: 1px solid #333; display: flex; gap: 1em;
+         align-items: baseline; }}
+#vhead .path {{ display: inline; margin: 0; flex: 1; overflow-wrap: anywhere; }}
+#vhead button {{ background: #2a2a2a; color: #d0d0d0; border: 1px solid #444;
+                font: inherit; cursor: pointer; }}
+#vbody {{ overflow: auto; flex: 1; padding: 8px 16px; }}
+#vbody .ln {{ user-select: none; }}
+#vbody .hit {{ background: #3a3a1a; }}
+#vbody .here {{ background: #5a4a10; outline: 1px solid #ffd75f; }}
+.t0 {{ color: #ff5f5f; font-weight: bold; }}
+.t1 {{ color: #ffd75f; font-weight: bold; }}
+.t2 {{ color: #ff87ff; font-weight: bold; }}
+.t3 {{ color: #5fffff; font-weight: bold; }}
+.t4 {{ color: #87ff5f; font-weight: bold; }}
+.t5 {{ color: #5f87ff; font-weight: bold; }}
+</style></head><body>
+"""
+
+
+def file_url(path):
+    return "file://" + urllib.parse.quote(path.encode("utf-8", "surrogateescape"))
+
+
+def read_for_view(path, budget):
+    """A file's lines for the in-page viewer, or None when it is too big.
+
+    Lines split on \n alone, as ripgrep counts them, so the viewer's line
+    numbers are the ones printed; each is shown the way snippets are.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size > min(VIEW_MAX_FILE, budget):
+            return None
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    # ripgrep transcodes files that open with a UTF-16 or UTF-8 byte order
+    # mark before searching them; do the same so the lines are the ones it saw.
+    for bom, codec in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"),
+                       (b"\xef\xbb\xbf", "utf-8")):
+        if data.startswith(bom):
+            text = data[len(bom):].decode(codec, "replace")
+            break
+    else:
+        text = data.decode("utf-8", "surrogateescape")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [sanitize(l[:-1] if l.endswith("\r") else l)[0]
+            if not l.isprintable() or "\t" in l else l for l in lines]
+
+
+def write_html(args, groups, foot, tag):
+    """Write the grouped output as HTML with linked paths; return its path.
+
+    groups is [(full_path, [(line_no, snippet, spans, continued)])], where
+    continued marks a further snippet of the same long line. A plain click on a
+    path or line number opens the file in an in-page viewer at that line, which
+    works for every text type (Firefox downloads .csv, .yaml and friends rather
+    than showing them) and can jump to a line, which file:// links can't.
+    Files too big or binary to embed keep a plain file:// link.
+    """
+    esc = html.escape
+    out = [HTML_HEAD.format(title=esc(" ".join(args.terms)) + f" [{tag}]")]
+    legend = "  ".join(html_mark(esc(t), i) for i, t in enumerate(args.terms))
+    out.append(f'<pre><span class="dim">terms:</span> {legend}</pre>\n')
+    files, budget = [], VIEW_MAX_TOTAL
+    for full, rows in groups:
+        url = esc(file_url(full))
+        lines = read_for_view(full, budget)
+        if lines is None:
+            data = ""
+        else:
+            budget -= sum(len(l) + 1 for l in lines)
+            data = f' data-f="{len(files)}"'
+            files.append({"path": full, "lines": lines,
+                          "hits": sorted({r[0] for r in rows})})
+        out.append(f'<pre><a class="path" href="{url}"{data}>{esc(full)}</a>')
+        for ln, snippet, spans, more in rows:
+            out.append(f'\n<a class="ln" href="{url}"{data} data-ln="{ln}">{ln:>6}</a>'
+                       f'<span class="dim">{"+" if more else ":"}</span> '
+                       + paint(snippet, spans, html_mark, esc))
+        out.append("</pre>\n")
+    out.append(f'<pre class="dim"><br>{esc(foot)}</pre>\n')
+    blob = json.dumps(files, ensure_ascii=True).replace("</", "<\\/")
+    out.append(HTML_TAIL.replace("FILES_JSON", blob))
+
+    if args.html_out:
+        dest = os.path.abspath(os.path.expanduser(args.html_out))
+        try:
+            f = open(dest, "w", encoding="utf-8", errors="surrogateescape")
+        except OSError as e:
+            die(f"cannot write {dest}: {e.strerror}")
+    else:
+        fd, dest = tempfile.mkstemp(
+            prefix=time.strftime("rgchain-%Y%m%d-%H%M%S-"), suffix=".html", dir="/tmp")
+        f = os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape")
+    with f:
+        f.write("".join(out))
+    return dest
+
+
+# --- desktops ---------------------------------------------------------------
+# Opening the page in a new browser window, optionally on a given workspace, is
+# desktop-specific. A backend implements open(); the window must be created on
+# the target workspace, not moved there afterwards.
+
+def default_browser_exec():
+    """The default browser's executable, from its .desktop file."""
+    try:
+        entry = subprocess.run(["xdg-settings", "get", "default-web-browser"],
+                               capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return None
+    for base in ("~/.local/share", "~/.nix-profile/share", "/usr/share"):
+        f = os.path.join(os.path.expanduser(base), "applications", entry)
+        if entry and os.path.isfile(f):
+            with open(f, errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Exec="):
+                        return line[5:].split()[0]
+    return None
+
+
+QUIET = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+             stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def browser_argv(path, cmd=None):
+    """argv opening path in a new browser window.
+
+    cmd is a browser command line from --browser; a {} in it stands for the
+    page, otherwise `--new-window PATH` is appended. A new window rather than
+    xdg-open's tab: with Firefox's loadDivertedInBackground an external tab
+    lands hidden in the background.
+    """
+    if cmd:
+        argv = [os.path.expanduser(a) for a in shlex.split(cmd)]
+        if "{}" in argv:
+            return [path if a == "{}" else a for a in argv]
+        return argv + ["--new-window", path]
+    exe = default_browser_exec() or shutil.which("firefox")
+    return [exe, "--new-window", path] if exe else ["xdg-open", path]
+
+
+class Desktop:
+    name = "generic"
+    workspaces = False      # can open a window on a chosen workspace
+
+    def __init__(self, browser=None):
+        self.browser = browser
+
+    @staticmethod
+    def detect():
+        return True
+
+    def launch_argv(self, path):
+        return browser_argv(path, self.browser)
+
+    def open(self, path, workspace=None, follow=True):
+        subprocess.Popen(self.launch_argv(path), **QUIET)
+
+
+class Hyprland(Desktop):
+    """Hyprland the omarchy way: default browser from xdg-settings under uwsm.
+
+    The browser hands the URL to its running instance and exits, so the window
+    belongs to another process and an `exec [workspace N]` rule can't catch it.
+    Instead a named window rule is armed for the browser's next new window
+    (by its pre-load title, so any class works: profiles started with --name
+    get their own) and disarmed the moment that window opens, as seen on
+    Hyprland's event socket. The window is created on the workspace.
+    """
+    name = "hyprland"
+    workspaces = True
+    RULE = "windowrule[rgchain-open]"
+    NEW_TITLE = "^Mozilla Firefox$"     # every new Firefox window, before load
+
+    @staticmethod
+    def detect():
+        return bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+                    and shutil.which("hyprctl"))
+
+    def launch_argv(self, path):
+        argv = browser_argv(path, self.browser)
+        if shutil.which("uwsm-app") and argv[0] != "xdg-open":
+            return ["uwsm-app", "--"] + argv
+        return argv
+
+    def _kw(self, key, value):
+        subprocess.run(["hyprctl", "keyword", f"{self.RULE}:{key}", value],
+                       capture_output=True)
+
+    def open(self, path, workspace=None, follow=True):
+        if not workspace:
+            subprocess.Popen(self.launch_argv(path), **QUIET)
+            return
+        # Waiting for the window outlives rgchain, so a detached copy does it.
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), OPEN_CMD,
+                          path, workspace, "follow" if follow else "stay",
+                          self.browser or ""], **QUIET)
+
+    def open_on(self, path, workspace, follow):
+        """Detached half of open(): arm the rule, launch, disarm on open."""
+        argv = self.launch_argv(path)
+        title = re.compile(self.NEW_TITLE)
+        sock_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "hypr",
+                                 os.environ["HYPRLAND_INSTANCE_SIGNATURE"],
+                                 ".socket2.sock")
+        import socket
+        ev = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ev.connect(sock_path)
+        ev.settimeout(15)
+        self._kw("match:class", ".*")     # clear the class match older runs set
+        self._kw("match:initial_title", self.NEW_TITLE)
+        self._kw("workspace", workspace if follow else f"{workspace} silent")
+        # Firefox activates its new window, and with misc:focus_on_activate that
+        # pulls focus even past `silent`; same pair as the ffx workspace pins.
+        self._kw("no_initial_focus", "off" if follow else "on")
+        self._kw("focus_on_activate", "on" if follow else "off")
+        self._kw("enable", "true")
+        win = None
+        try:
+            subprocess.Popen(argv, **QUIET)
+            for name, data in self._events(ev):
+                if win is None and name == "openwindow":
+                    # openwindow>>ADDRESS,WORKSPACE,CLASS,TITLE
+                    parts = data.split(",", 3)
+                    if len(parts) == 4 and title.match(parts[3]):
+                        win = parts[0]
+                        # Firefox asks to activate the window right after it
+                        # maps; the rule (its focus_on_activate off) has to
+                        # outlive that, so keep it until the page title lands.
+                        ev.settimeout(3)
+                elif win and name == "windowtitlev2" and data.startswith(win + ","):
+                    break
+            if win is None:
+                return 1
+        except OSError:                     # includes the timeouts
+            if win is None:
+                return 1
+        finally:
+            self._kw("enable", "false")
+            ev.close()
+        if follow:
+            # A non-silent rule won't pull focus across monitors; this does.
+            subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:0x{win}"],
+                           capture_output=True)
+        return 0
+
+    @staticmethod
+    def _events(sock):
+        """(name, data) pairs from Hyprland's event socket."""
+        buf = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            *done, buf = buf.split(b"\n")
+            for line in done:
+                name, _, data = line.decode("utf-8", "replace").partition(">>")
+                yield name, data
+
+
+
+class Sway(Desktop):
+    """sway and i3 (same IPC): no workspace support yet, opens normally."""
+    name = "sway/i3"
+
+    @staticmethod
+    def detect():
+        return bool(os.environ.get("SWAYSOCK") or os.environ.get("I3SOCK"))
+
+
+class Gnome(Desktop):
+    """GNOME: no workspace support yet (Mutter has no rule CLI)."""
+    name = "gnome"
+
+    @staticmethod
+    def detect():
+        return "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+
+
+class Kde(Desktop):
+    """KDE Plasma: no workspace support yet (would be a KWin window rule)."""
+    name = "kde"
+
+    @staticmethod
+    def detect():
+        return "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+
+
+DESKTOPS = [Hyprland, Sway, Gnome, Kde, Desktop]
+OPEN_CMD = "--internal-open-on-workspace"
+
+
+def desktop(browser=None):
+    return next(d for d in DESKTOPS if d.detect())(browser)
+
+
+def emit_html(args, groups, foot):
+    tag = os.urandom(3).hex()
+    dest = write_html(args, groups, foot, tag)
+    print(f"{C.dim}html: {dest}{C.off}", file=sys.stderr)
+    if not args.open:
+        return
+    d = desktop(args.browser)
+    if args.workspace and not d.workspaces:
+        print(f"rgchain: --ws not supported on {d.name} yet, opening normally",
+              file=sys.stderr)
+    d.open(dest, args.workspace, args.follow)
+
+
+def main():
+    if len(sys.argv) == 6 and sys.argv[1] == OPEN_CMD:
+        return Hyprland(sys.argv[5] or None).open_on(
+            sys.argv[2], sys.argv[3], sys.argv[4] == "follow")
+    if not RG:
+        die("ripgrep (rg) is not on PATH")
+
+    p = argparse.ArgumentParser(
+        prog="rgchain",
+        description="Chain search terms: files matching A, then B within those, then C.",
+        epilog="Display: -T last (default) prints the final term's matches, -T all "
+               "prints every term's. -m caps matches per file per term (default 3), "
+               "-A lifts every cap. So: -A = all matches for the last term, "
+               "-T all -m 1 = one match per term, -T all -A = everything.",
+    )
+    p.add_argument("terms", nargs="+", metavar="TERM",
+                   help="terms to chain; every file printed contains all of them")
+    p.add_argument("-d", "--dir", action="append", default=[], metavar="PATH",
+                   help="search root, repeatable (default: .)")
+    p.add_argument("-F", "--fixed", action="store_true", help="literal terms, not regex")
+    p.add_argument("-r", "--raw", action="store_true",
+                   help="plain ripgrep regex: ( ) [ ] { } are metachars, escape "
+                        "them to match literally (default: they are literal)")
+    p.add_argument("-w", "--word", action="store_true", help="match whole words only")
+    p.add_argument("-i", "--ignore-case", action="store_true")
+    p.add_argument("-s", "--case-sensitive", action="store_true",
+                   help="force case sensitivity (default: smart case)")
+    p.add_argument("--no-hidden", dest="hidden", action="store_false",
+                   help="skip dotfiles and dotdirs (they are searched by default)")
+    p.add_argument("-g", "--glob", action="append", default=[], metavar="GLOB",
+                   help="ripgrep glob filter, repeatable")
+    p.add_argument("-t", "--type", action="append", default=[], metavar="TYPE",
+                   help="ripgrep file type, repeatable (e.g. -t py)")
+    p.add_argument("-T", "--terms-shown", choices=("last", "all"), default="last",
+                   metavar="last|all",
+                   help="whose matches to print (default: last)")
+    p.add_argument("-m", "--max-per-file", type=int, default=3, metavar="N",
+                   help="matches per file per term, 0 for all (default: 3)")
+    p.add_argument("--max-total", type=int, default=200, metavar="N",
+                   help="lines printed overall, 0 for all (default: 200)")
+    p.add_argument("-A", "--all-matches", action="store_true",
+                   help="no caps: same as -m 0 --max-total 0")
+    p.add_argument("-W", "--width", type=int, default=0, metavar="N",
+                   help="snippet width (default: fit the terminal)")
+    p.add_argument("-l", "--files", action="store_true",
+                   help="list the surviving files only, no match lines")
+    p.add_argument("-0", "--null", action="store_true",
+                   help="with -l, separate paths with NUL for xargs -0")
+    p.add_argument("-f", "--flat", action="store_true",
+                   help="one path:line:col: line per match instead of grouping")
+    p.add_argument("-H", "--html", action="store_true",
+                   help="also write the output as HTML with clickable paths "
+                        "(a new /tmp/rgchain-*.html unless -o is given)")
+    p.add_argument("-o", "--html-out", metavar="FILE",
+                   help="save the HTML to FILE instead of /tmp (implies -H)")
+    p.add_argument("--no-open", dest="open", action="store_false",
+                   help="with -H, don't open the HTML in the default browser")
+    p.add_argument("-B", "--browser", metavar="CMD",
+                   help="browser command to open the HTML with, e.g. "
+                        "'firefox -P work'; {} marks the page, else --new-window "
+                        "PAGE is appended (implies -H; default: $RGCHAIN_BROWSER, "
+                        "then the default browser)")
+    p.add_argument("--ws", dest="workspace", metavar="WS",
+                   help="open the HTML window on workspace WS and switch there "
+                        "(implies -H; Hyprland/omarchy: a number or name:X)")
+    p.add_argument("--stay", dest="follow", action="store_false",
+                   help="with --ws, open the window there but stay on this workspace")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="show per-stage counts and ripgrep errors")
+    args = p.parse_args()
+
+    args.html = args.html or bool(args.html_out or args.workspace or args.browser)
+    args.browser = args.browser or os.environ.get("RGCHAIN_BROWSER") or None
+    if args.all_matches:
+        args.max_per_file = 0
+        args.max_total = 0
+    args.patterns = (list(args.terms) if args.raw or args.fixed
+                     else [soften(t) for t in args.terms])
+    args.show = (list(range(len(args.terms))) if args.terms_shown == "all"
+                 else [len(args.terms) - 1])
+
+    tty = sys.stdout.isatty()
+    if args.color == "never" or (args.color == "auto" and not tty):
+        C.disable()
+    if args.color == "auto" and not tty:
+        args.flat = True
+    roots = args.dir or ["."]
+    for r in roots:
+        if not os.path.exists(r):
+            die(f"no such path: {r}")
+
+    # --- narrowing ---------------------------------------------------------
+    counts, targets = [], roots
+    for i, term in enumerate(args.terms):
+        targets = narrow(args.patterns[i], targets, args, first=(i == 0))
+        counts.append(len(targets))
+        if args.verbose:
+            print(f"{C.dim}[{i + 1}/{len(args.terms)}] {term!r}: "
+                  f"{len(targets)} files{C.off}", file=sys.stderr)
+        if not targets:
+            break
+
+    chain = " → ".join(f"{t}:{n}" for t, n in zip(args.terms, counts))
+    if not targets:
+        print(f"{C.dim}no files match all {len(args.terms)} terms ({chain}){C.off}",
+              file=sys.stderr)
+        return 1
+
+    if args.files:
+        end = "\0" if args.null else "\n"
+        for path in sorted(targets):
+            print(os.path.abspath(path), end=end)
+        sys.stdout.flush()
+        foot = f"{len(targets)} files ({chain})"
+        print(f"{C.dim}{foot}{C.off}", file=sys.stderr)
+        if args.html:
+            emit_html(args, [(os.path.abspath(p), []) for p in sorted(targets)], foot)
+        return 0
+
+    # --- matches, rendered -------------------------------------------------
+    lines, available, dropped = gather(targets, args)
+    term_w = args.width or shutil.get_terminal_size((100, 24)).columns
+
+    if C.on and len(args.terms) > 1:
+        legend = "  ".join(f"{term_color(i)}{t}{C.off}" for i, t in enumerate(args.terms))
+        print(f"{C.dim}terms:{C.off} {legend}", file=sys.stderr)
+
+    # --max-total is checked between files only: a file is printed whole (up to
+    # -m per term) or not at all, so no printed file is missing a shown term.
+    shown, groups = 0, []
+    for path in sorted(lines):
+        if args.max_total and shown >= args.max_total:
+            break
+        full = os.path.abspath(path)
+        group = (full, [])
+        groups.append(group)
+        if not args.flat:
+            print(f"{C.path}{full}{C.off}")
+        for ln in sorted(lines[path]):
+            text, spans, need = lines[path][ln]
+            if args.flat:
+                head = f"{C.path}{full}{C.sep}:{C.line}{ln}{C.sep}:"
+                # The path can swallow the line; keep the content readable
+                # and let the terminal wrap instead of truncating it.
+                avail = max(60, term_w - len(full) - len(str(ln)) - 12)
+            else:
+                avail = max(20, term_w - 8)
+            for k, (snippet, adj, col) in enumerate(window(text, spans, need, avail)):
+                if args.flat:
+                    prefix = f"{head}{C.line}{col}{C.sep}:{C.off} "
+                else:
+                    prefix = f"{C.line}{ln:>6}{C.sep}{'+' if k else ':'}{C.off} "
+                print(prefix + paint(snippet, adj))
+            if args.html:
+                # The HTML is always grouped, so it gets the grouped width.
+                for k, (snippet, adj, _) in enumerate(
+                        window(text, spans, need, max(20, term_w - 8))):
+                    group[1].append((ln, snippet, adj, k > 0))
+            shown += 1
+        if not args.flat:
+            print()
+
+    sys.stdout.flush()
+    scope = "all terms" if args.terms_shown == "all" else f"{args.terms[-1]!r}"
+    kept = sum(len(v) for v in lines.values())
+    foot = (f"{shown} lines from {available} matches of {scope} "
+            f"in {len(lines)} files ({chain})")
+    if dropped or shown < kept:
+        foot += "  [truncated: -A for all]"
+    print(f"{C.dim}{foot}{C.off}", file=sys.stderr)
+    if args.html:
+        emit_html(args, [g for g in groups if g[1]], foot)
+    return 0 if shown else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os._exit(0)
