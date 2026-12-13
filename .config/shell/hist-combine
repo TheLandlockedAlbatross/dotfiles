@@ -3,155 +3,296 @@
 # hist-combine - merge other history files of the same shell INTO a primary history file
 #
 # Usage:
-#   hist-combine [-n] [-a] [-s zsh|bash] (-p PRIMARY | --histfile FILE) FILE [FILE ...]
+#   hist-combine [-n] [-a] [--plain] [--format zsh|bash] -p PRIMARY FILE [FILE ...]
+#   hist-combine --shell zsh|bash --histfile "$HISTFILE" [options] FILE [FILE ...]   (what h runs)
 #
 # This is what `h merge` (h m) in ~/.zsh/custom/history.zsh and ~/.bash/custom/history.bash runs;
 # the rc files only pass the running shell and its HISTFILE and reload the shell's history list
 # afterwards. hist-merge (same directory) is the read-only merged VIEW; this is the one that writes.
 #
 # Files are handled as raw bytes (zsh files are metafied, commands may not be UTF-8): entries are
-# cut out of the files byte for byte and written back unchanged, only their order changes.
-# `hist-combine --help` has the full rules (formats, duplicates, order, safety).
+# cut out of the files byte for byte and written back unchanged, only their order changes. Each
+# format is parsed the way the shell itself reads it (zsh 5.9 readhistfile, bash 5.3
+# read_history with HISTTIMEFORMAT set), and the result is parsed again before it is written: if
+# the shell would load something different from what was meant, nothing is written.
+#
+# Steps: read, parse, merge and write the new file next to the primary and the backup, all
+# WITHOUT a lock. The new file is an O_TMPFILE with no name; it gets a random name
+# (.PRIMARY.hist-combine-XXXX.tmp) only just before the rename, so a merge killed in that
+# moment leaves that one file behind, and the next merge into the same primary deletes it
+# once it is 10 minutes old. Then, with zsh's lock held for a few milliseconds: check the
+# primary is still the file that was read, copy over what was appended since, rename. After
+# the rename the old file is watched for a short while for late appends.
+# `hist-combine --help` has the rules (formats, duplicates, order, safety).
 ####################################################################################################
 
 import errno
 import fcntl
+import hashlib
 import os
 import re
 import signal
 import socket
 import stat
 import sys
+import tempfile
 import time
+import urllib.parse
 
 PROG = "h merge"
 
 HELP = """\
-Usage: h merge [-n] [-a] [-p PRIMARY] FILE [FILE ...]      (h m for short)
-       hist-combine [-n] [-a] [-s SHELL] -p PRIMARY FILE [FILE ...]
+Usage: h merge [-n] [-a] [--plain] [--format SHELL] [-p PRIMARY] FILE [FILE ...]   (h m)
+       hist-combine [-n] [-a] [--plain] [--format SHELL] -p PRIMARY FILE [FILE ...]
 
 Merge the entries of one or more history files into a primary history file. Without -p the
 primary is this shell's own history file ($HISTFILE). The files given are only read.
 
 Options:
   -p, --into PRIMARY   merge into PRIMARY instead of $HISTFILE (this shell's file is left alone)
-  -n, --dry-run        print the counts and the backup that would be made; write nothing
+  -n, --dry-run        print the counts; write nothing (no backup, no lock, no temp file)
   -a, --all-dups       also collapse the same command run at different times to its latest
                        run, like zsh's hist_ignore_all_dups and bash's erasedups do in memory.
                        This thins the primary too, so it is off by default.
-  -s, --shell SHELL    zsh or bash: the format to assume for a file whose content and name
-                       do not tell (h passes the shell you are in)
-      --histfile FILE  the primary when -p is not given (h passes $HISTFILE)
+      --plain          treat files that have no timestamps and no history file name as
+                       plain history of the primary's shell (refused without this)
+      --format SHELL   zsh or bash: the primary's format. Needed for a primary whose name
+                       does not say (it is never guessed); taken as given, see Formats
+      --keep-backups N keep the newest N backups of this primary (default 10, at least 1;
+                       also HIST_COMBINE_KEEP_BACKUPS)
+  -s, --shell SHELL    (used by h) the running shell, which declares the format of --histfile
+      --histfile FILE  (used by h) this shell's history file: the primary when -p is not given
   -h, --help           show this help
 
 Formats:
   zsh and bash only, and the same shell on both sides: zsh files merge into a zsh primary,
   bash files into a bash primary; anything else is refused, naming the file and both
-  formats. fish files are refused. The format comes from the content: zsh timestamp lines
-  look like ': <epoch>:<elapsed>;command', bash ones like '#<epoch>' (the larger count wins).
-  A file with neither (no timestamps, or empty) is judged by its name (*zsh_history*,
-  *bash_history*), then by --shell. A source that still can not be told is read in the
-  primary's format. The primary's format decides, not the shell you are in: merging zsh
-  files into a zsh primary from bash works (and the bash history is not touched).
+  formats. The primary's format decides, not the shell you are in: zsh files merge into a
+  zsh primary from bash.
+  A file's format is DECLARED by its name (*zsh_history* or *bash_history*), for the
+  primary also by --format, and for this shell's own history file by the shell you are in.
+  The primary must be declared: its format is never guessed from its content (a plain zsh
+  history with '#5' command lines reads exactly like a bash history, and a wrong guess
+  would reorder it), so a primary with another name needs --format zsh or --format bash.
+  Evidence is timestamp lines, counted the way each shell reads the file: zsh's
+  ': <digits>:<digits>;' at the start of an entry (not inside a continued line), and
+  bash's '#<digits>' lines.
+  A file declared by its name or by being this shell's HISTFILE is refused when the other
+  shell's timestamp lines outnumber its own AND give a timestamp to at least half of the
+  entries the other shell would read in it. So a few lines of the other kind (a
+  '#1700000000' typed as a command, a short heredoc of zsh lines in a bash file) change
+  nothing, but a file where they outnumber its own timestamps and cover half its entries
+  is refused. --format on the primary is taken as given and skips this check, also for
+  a named primary when it agrees with the name (a different one is refused as a
+  contradiction); there is no such override for the files merged in.
+  A file to merge with no declaration takes the format it has evidence for. With evidence
+  for both, the larger side needs at least 3 lines and 5 times as many as the other;
+  otherwise the file is refused.
+  fish is refused: a file named *fish_history*, or one where fish blocks ('- cmd: ...'
+  followed by '  when: ...', starting where the shell starts an entry) outnumber the
+  file's own timestamp lines and make up at least half of its non-blank lines.
+  A file to merge with neither a declaration nor evidence needs --plain, and is then read
+  as the primary's shell; such a file is refused as binary when more than 1 byte in 10 is
+  a control character. Any file with a NUL byte is refused (zsh stops reading there, bash
+  cuts the line). For NUL padding left by a crash, strip the NULs into a copy first
+  (tr -d '\\000' < FILE > COPY), look at the copy and merge that.
 
 What counts as a duplicate:
   Every entry already in the primary is kept, even repeats (with -a only older repeats go).
-  An entry from a file is left out when the primary or an earlier file already has the same
-  command with the same timestamp. Commands are compared byte for byte: nothing is trimmed,
-  re-encoded or "fixed", so 'ls  -l' and 'ls -l' are different commands. The zsh elapsed
-  time is not compared (the first copy seen wins). An entry without a timestamp is a
-  duplicate only of the same command, also without a timestamp, in the primary or an
-  earlier file; repeats inside one file are kept, as without a time they can not be told
-  apart from separate runs. This loses nothing the history files themselves would have
-  kept; -a gives what the shells keep in memory.
+  An entry from a file is left out when the primary or an EARLIER file already has the same
+  command with the same timestamp; repeats inside one file are all kept, so giving the same
+  file twice adds one copy, and merging again adds nothing. Timestamps and commands are
+  compared as the shell reads them (zsh: ': 0100:...' is 64, octal, and the elapsed time is
+  ignored; bash drops a \\r before the newline), the bytes themselves are never changed:
+  nothing is trimmed, re-encoded or "fixed", so 'ls  -l' and 'ls -l' are different. An
+  entry without a timestamp is a duplicate only of the same command, also without one.
+  This loses nothing the history files themselves would have kept; -a gives what the
+  shells keep in memory.
 
 Order:
   The result is sorted by timestamp. Equal timestamps keep their order: primary first, then
   the files in the order given, each in its own order. Entries without a timestamp (zsh
-  without extended_history, bash without HISTTIMEFORMAT) go first, in that same order, the
-  way the h listing shows them; a file mixing both is split that way too. Timestamps of 0
-  sort before all others, ones in the future after all others.
-  If the primary's last entry is unfinished (no newline at the end, a zsh line ending in a
-  continuation backslash, or bash timestamp lines with no command after them) it stays
-  last, untouched, since a shell may be writing it. In a file being merged in, a last entry
-  cut off that way (continuation backslash, or timestamp lines with nothing after) is
-  skipped and counted; a last line that only lacks its newline is taken whole.
+  without extended_history, bash without HISTTIMEFORMAT, and zsh's blank lines, which zsh
+  reads as empty entries) go first, in that same order, the way the h listing shows them.
+  A zsh line that starts with ':' but is not a full timestamp (': foo') counts as time 0
+  here and goes near the top; zsh itself gives it the time the file is read.
+  A last line with no newline: zsh 5.9 reads it, bash 5.3 does not. In a file being merged
+  in, that last entry is taken, gets its newline in the result, and the report says so.
+  An entry that is clearly cut off (a zsh line ending in a continuation backslash, bash
+  timestamp lines with nothing after them) is skipped and counted. In the primary, an
+  unfinished last entry (no newline, or cut off) stays last, byte for byte: a shell may
+  still be writing it.
   If nothing new would be added, nothing is written at all.
-
-bash files:
-  A file whose first line is a '#<epoch>' line is read the way bash reads it with
-  HISTTIMEFORMAT set: an entry is everything up to the next timestamp line, so multi-line
-  commands stay whole (a command line that itself looks like '#123' is a timestamp to bash,
-  and here too). Otherwise every line is an entry. A merge whose result would make bash
-  split multi-line entries (the result would not start with a timestamp line) is refused.
+  Before writing, the result is loaded the way the shell loads it and compared with what
+  was meant (the merged entries, then whatever the shell loaded from the primary's
+  unfinished end). If they differ (for example a bash file with multi-line entries that
+  would no longer start with a '#<epoch>' line, so bash would split them), nothing is
+  written.
 
 Safety:
   Before writing, the primary is copied to ~/.local/state/hist-combine/ ($XDG_STATE_HOME if
-  set) with its permissions, and the copy's path is printed. The new file is written next
-  to the primary, synced and renamed over it: the primary is the old file or the new one,
-  never a mix, and a failure leaves it as it was. Its mode is the primary's without group
-  and other bits (0600 for a normal history file), whatever the umask. A symlinked primary
-  is written through, the link stays.
-  Refused: a primary that does not exist (create it first, it is not made for you), is not
-  a regular file, is not yours or has other hard links; a file to merge that is missing,
-  unreadable, a directory, or the primary itself (also through a symlink or a hard link).
-  Live primaries: while merging it holds zsh's lock on the primary (PRIMARY.LOCK, and an
-  fcntl lock for hist_fcntl_lock), so zsh shells do not write meanwhile (with
-  inc_append_history zsh keeps the command and writes it with its next one, or at exit;
-  other zsh writes wait). bash takes no lock: lines
-  appended to the primary after it was read are copied to the end of the new file as they
-  were written (so they are not sorted in). If the primary changes in any other way after
-  it was read (it shrinks or is edited: size, time and content are checked), the merge is
-  redone; if it is replaced by another file (new inode), nothing is written.
-  Killed halfway (kill -9, power loss), it can leave a hidden .NAME.hist-combine-PID.tmp
-  beside the primary (removed by the next run) and a backup; the primary is untouched.
+  set) with its permissions, and the copy's path is printed. The copy is named after the
+  primary's full path (quoted) and the time in UTC, as in
+  %2Fhome%2Fme%2F.zsh_history.20261212-203734Z; a path too long for a file name gives
+  h-<hash of the path>-<start of the file name> instead. Only the newest 10 copies of
+  each primary are kept (--keep-backups); older copies of THAT primary made by this tool
+  are deleted after the merge, nothing else is touched.
+  The new file is written next to the primary, synced and renamed over it: the primary is
+  the old file or the new one, never a mix. Its mode is the primary's without group and
+  other bits (0600), whatever the umask. A symlinked primary is written through, the link
+  stays. Refused: a primary that does not exist (it is not created for you), is not a
+  regular file, is not yours, is read-only (mode 0400 and the like) or has other hard
+  links; a file to merge that is missing, unreadable, a directory, or the primary itself
+  (also through a symlink or a hard link).
+  The new file has no name until just before the rename. A merge killed in that moment
+  leaves .PRIMARY.hist-combine-XXXX.tmp beside the primary; the next merge into the same
+  primary deletes it once it is 10 minutes old (only a regular file of yours, mode 0600).
+  Live primaries: zsh's lock (PRIMARY.LOCK for every name in a symlink chain, and an fcntl
+  lock for hist_fcntl_lock) is taken only for the final step, a few milliseconds whatever
+  the size: check that the primary is still the file read (if another merge replaced it,
+  merge again against the new one), copy what was appended since it was read, rename.
+  While it is held, zsh skips its per-command append (inc_append_history) and writes the
+  entry with its next command; a zsh saving at exit waits for it. A merge killed with
+  kill -9 inside that step can leave a PRIMARY.LOCK that zsh honours for 10 s (exits wait,
+  per-command writes are put off). bash takes no lock: lines appended at any time before
+  the rename are kept (copied to the end, not sorted in), and the old file is watched for
+  0.2 s after the rename for a bash that opened it just before; a write to the old file
+  later than that is lost. Edits other than appends (the primary shrinks or changes in its
+  last 64 KiB) make it merge again; in-place edits further up that keep the inode, the
+  size growing and the last 64 KiB are not noticed (no shell edits that way).
+  Ctrl+C before the final step stops cleanly; once that step starts it finishes first.
 
-Exit status: 0 merged, or nothing to do; 1 refused or failed; 2 bad usage.
+Other running shells:
+  The shell that runs h merge on its own file reloads its list. Other shells keep theirs:
+  zsh with share_history reads the file again at each prompt from where it stopped last
+  time. After a merge that place has moved, so zsh starts over and takes again every
+  entry not older than the last one it had read. With hist_ignore_all_dups (history.zsh
+  sets it) the new copies replace the old ones and nothing shows twice. Without it, in
+  the shell that merged, the h merge line can show up to three times and other recent
+  lines twice when share_history is on, and the h merge line twice without
+  share_history; other zsh shells with share_history show recent lines twice. The file
+  has each entry once.
+  bash shells that rewrite the file: bash's history -n remembers only how many lines it
+  has read, so after a merge that added N entries it reads the last N entries of the file
+  again as if new. With PROMPT_COMMAND 'history -a; history -n' and histappend (as
+  history.bash sets), every other bash shell on that file then has those N entries twice
+  in memory (history, the up arrow); the file stays right. Without histappend, the next
+  history -a writes them to the file again; a shell that runs history -w, or exits
+  without histappend, writes its whole doubled list back, and with a small HISTFILESIZE
+  that pushes older entries out. After a merge run 'history -c; history -r' in the other
+  bash shells, or open new ones.
+
+Exit status: 0 merged, or nothing to do; 1 refused or failed, primary unchanged; 2 bad
+usage; 3 merged, but something after the rename failed (the message says what; the late
+appends and the backup pruning are still done). A closed or broken output (h m ... |
+head -1) neither stops the merge nor changes the status; the rest of the report is
+dropped.
 """
 
-ZSH_TS = re.compile(rb"^: ([0-9]+):([0-9]+);")
-ZSH_TS_M = re.compile(rb"^: [0-9]+:[0-9]+;", re.M)
-BASH_TS_M = re.compile(rb"^#[0-9]", re.M)
-FISH_M = re.compile(rb"^- cmd: ", re.M)
+ZSH_STRICT = re.compile(rb"^: [0-9]+:[0-9]+;")
+BASH_STRICT = re.compile(rb"^#[0-9]+\r?$")
+# upper bounds of the counts above (every such line, wherever it is), fast on big files
+QUICK = {"zsh": re.compile(rb"^: [0-9]+:[0-9]+;", re.M),
+         "bash": re.compile(rb"^#[0-9]+\r?$", re.M),
+         "fish": re.compile(rb"^- cmd: ", re.M)}
 DIGITS = re.compile(rb"[0-9]+")
 
-MAX_ATTEMPTS = 8          # re-reads when the primary keeps changing under us
+KEEP_DEFAULT = 10
+MAX_ATTEMPTS = 8          # merges again when another merge replaced the primary meanwhile
 LOCK_WAIT = 15.0          # seconds to wait for another shell's lock
 LOCK_STALE = 10           # zsh's rule: a PRIMARY.LOCK older than this is abandoned
+TAIL_CHECK = 65536        # bytes before the read end compared under the lock
+POLL_AFTER = 0.2          # seconds the old file is watched after the rename
+SIGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class Refuse(Exception):
-    """A refusal or failure with a message for the user; nothing has been written."""
+    """A refusal or failure with a message; the primary has not been changed."""
+
+
+class AfterRename(Exception):
+    """A failure after the new file was renamed into place."""
+
+
+_out_lost = False
+
+
+def emit(text):
+    """Print a line. If the output is gone (closed pipe, closed stdout) the rest of the output
+    is dropped silently: the merge goes on and the exit status is the merge's."""
+    global _out_lost
+    if _out_lost:
+        return
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError, AttributeError):
+        _out_lost = True
+        try:
+            fd = os.open(os.devnull, os.O_WRONLY)
+            if fd != 1:
+                os.dup2(fd, 1)      # so the flush at exit does not fail either
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def std_fds():
+    """A closed stdin/stdout/stderr is opened on /dev/null first, so no file this tool opens
+    can end up as fd 0-2."""
+    for fd in (0, 1, 2):
+        try:
+            os.fstat(fd)
+        except OSError:
+            n = os.open(os.devnull, os.O_RDWR)
+            if n != fd:
+                os.dup2(n, fd)
+                os.close(n)
 
 
 def say(msg):
-    print(f"{PROG}: {msg}", flush=True)
+    emit(f"{PROG}: {msg}")
+
+
+def shown(path):
+    """A path for messages: control characters and undecodable bytes as \\xNN."""
+    out = []
+    for ch in str(path):
+        o = ord(ch)
+        if 0xDC80 <= o <= 0xDCFF:
+            out.append(f"\\x{o - 0xDC00:02x}")
+        elif o < 0x20 or o == 0x7F or 0x80 <= o <= 0x9F:
+            out.append(f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def tilde(path):
-    home = os.environ.get("HOME", "")
-    if home and (path == home or path.startswith(home.rstrip("/") + "/")):
-        return "~" + path[len(home.rstrip("/")):]
+    home = os.environ.get("HOME", "").rstrip("/")
+    if home and (path == home or path.startswith(home + "/")):
+        return "~" + path[len(home):]
     return path
 
 
 ####################################################################################################
-# Parsing. An entry is [ts, key, raw]: ts the epoch (None when the entry has none), key the
-# command bytes that duplicates are judged on, raw the exact bytes of the entry in its file
-# (timestamp line(s), command line(s), blank lines that followed it), always ending in b"\n"
-# except for an unfinished last entry.
+# Parsing. An entry is [ts, key, raw, nkey]: ts the time as the shell reads it (None for none),
+# key the command as the shell reads it (what duplicates are judged on), raw the exact bytes in
+# the file, ending in b"\n", nkey the number of lines in the command.
 ####################################################################################################
 
 class Parsed:
     def __init__(self):
-        self.entries = []     # complete entries
-        self.tail = None      # unfinished last entry (raw bytes) or None
+        self.entries = []
+        self.tail = None        # unfinished last entry (raw bytes), kept last in a primary
+        self.tail_kind = None   # "open": no newline at the end; "cut": cut off; "blank"
         self.tail_why = ""
-        self.multiline = False  # bash: read with multi-line entries
+        self.tail_entry = None  # "open" only: the entry with a newline added (taken from a source)
+        self.bad = None         # why zsh can not read the file, if it can not
+        self.ts_lines = 0       # bash: '#<digits>' lines it reads as timestamps
 
 
 def split_lines(data):
-    """Lines without their b'\\n', and whether the data ended in one."""
     if not data:
         return [], True
     lines = data.split(b"\n")
@@ -161,52 +302,92 @@ def split_lines(data):
     return lines, ends_nl
 
 
+def zstrtol(s, i):
+    """zsh's zstrtol(s, NULL, 0) from offset i: blanks, sign, 0x/0b/0 prefixes, digits."""
+    n = len(s)
+    while i < n and s[i] in (0x20, 0x09):
+        i += 1
+    neg = False
+    if i < n and s[i] == 0x2D:
+        neg = True
+        i += 1
+    elif i < n and s[i] == 0x2B:
+        i += 1
+    base = 10
+    if i < n and s[i] == 0x30:
+        c = s[i + 1] if i + 1 < n else 0
+        if c in (0x78, 0x58):
+            base, i = 16, i + 2
+        elif c in (0x62, 0x42):
+            base, i = 2, i + 2
+        else:
+            base, i = 8, i + 1
+    val = 0
+    while i < n:
+        c = s[i]
+        if 0x30 <= c <= 0x39:
+            d = c - 0x30
+        elif 0x61 <= c <= 0x7A:
+            d = c - 0x61 + 10
+        elif 0x41 <= c <= 0x5A:
+            d = c - 0x41 + 10
+        else:
+            break
+        if d >= base:
+            break
+        val = val * base + d
+        i += 1
+    if val >= 1 << 63:
+        raise ValueError("a timestamp too large for zsh (it stops reading the file there)")
+    return -val if neg else val
+
+
+def zsh_read(text):
+    """(time, command) of one zsh entry as readhistfile sees it (continuations joined)."""
+    if text[:1] == b":":
+        stim = zstrtol(text, 1)
+        j = text.find(b":", 1)
+        if j < 0:
+            return stim, b""
+        k = text.find(b";", j + 1)
+        return stim, (text[k + 1:] if k >= 0 else b"")
+    if text[:2] == b"\\:":
+        return None, text[1:]
+    return None, text
+
+
 def parse_zsh(data):
-    """zsh: a line ending in a backslash continues on the next line (zsh writes a command that
-    itself ends in a backslash with an added space, so this is unambiguous); a first line
-    ': <epoch>:<elapsed>;' carries the timestamp. Blank lines ride along with the entry before."""
+    """zsh 5.9: a line ending in a backslash continues on the next one (a command that itself
+    ends in a backslash is written with an added space); a line starting with ':' carries
+    the time; a blank line is an empty entry. A last line with no newline is read (tail
+    "open"); a last line ending in a continuation backslash is cut off (tail "cut": zsh drops
+    it when a newline follows, and reads it with the backslash when none does)."""
     p = Parsed()
     lines, ends_nl = split_lines(data)
     n = len(lines)
-    prefix = []
     i = 0
-    entries = p.entries
     while i < n:
-        line = lines[i]
-        if line == b"":
-            if entries:
-                entries[-1][2] += b"\n"
-            else:
-                prefix.append(b"")
-            i += 1
-            continue
         start = i
         while lines[i].endswith(b"\\") and i + 1 < n:
             i += 1
         body = lines[start:i + 1]
         last = i == n - 1
-        dangling = last and ends_nl and lines[i].endswith(b"\\")
-        raw = b"\n".join(prefix + body) + (b"\n" if (ends_nl or not last) else b"")
-        prefix = []
-        if last and (dangling or not ends_nl):
-            p.tail = raw
-            p.tail_why = ("ends in a continuation backslash" if dangling
-                          else "has no newline at the end")
+        raw = b"\n".join(body) + (b"\n" if (ends_nl or not last) else b"")
+        try:
+            ts, key = zsh_read(b"\n".join(body))
+        except ValueError as e:
+            p.bad = p.bad or f"{e} (line {start + 1})"
+            ts, key = None, b"\n".join(body)
+        if last and lines[i].endswith(b"\\"):
+            p.tail, p.tail_kind = raw, "cut"
+            p.tail_why = "ends in a continuation backslash (cut off)"
+        elif last and not ends_nl:
+            p.tail, p.tail_kind = raw, "open"
+            p.tail_why = "has no newline at the end"
+            p.tail_entry = [ts, key, raw + b"\n", len(body)]
         else:
-            m = ZSH_TS.match(body[0])
-            if m:
-                ts = int(m.group(1))
-                key = b"\n".join([body[0][m.end():]] + body[1:])
-            else:
-                ts = None
-                key = b"\n".join(body)
-            entries.append([ts, key, raw])
+            p.entries.append([ts, key, raw, len(body)])
         i += 1
-    if prefix:
-        # only blank lines (no entry at all): keep them as they are
-        if p.tail is None:
-            p.tail = b"\n".join(prefix) + b"\n"
-            p.tail_why = "is only blank lines"
     return p
 
 
@@ -216,94 +397,264 @@ def is_bash_ts(line):
 
 
 def parse_bash(data):
-    """bash, as read_history does it with HISTTIMEFORMAT set: '#<digit>...' lines are timestamps
-    (the last of a run wins); when the file's first line is one, a command runs until the next
-    timestamp line (multi-line entries), else each line is its own entry. Empty lines (also a
-    lone \\r) are skipped by bash; here they ride along with the entry before."""
+    """bash 5.3 with HISTTIMEFORMAT set: '#<digit>' lines are timestamps (the last of a run
+    wins). If the first line is one, an entry runs to the next timestamp line, blank lines
+    included (blank lines right after a timestamp are dropped); otherwise every non-blank
+    line is an entry. A \\r before the newline is dropped. A last line with no newline is
+    not read by bash; here it ends an entry that is kept as tail "open" (taken from a source,
+    with a newline added). Blank lines bash drops stay in the bytes of the entry before (or
+    after)."""
     p = Parsed()
     lines, ends_nl = split_lines(data)
-    n = len(lines)
-    p.multiline = n > 0 and is_bash_ts(lines[0])
-    pending = []          # raw timestamp lines (and blanks) waiting for their command
+    multiline = bool(lines) and is_bash_ts(lines[0])
+    pending = []          # raw lines (timestamps, dropped blanks) waiting for a command line
     pending_ts = None
     built = []            # [ts, key_lines, raw_lines]
     cur = None
     for line in lines:
         if is_bash_ts(line):
+            if BASH_STRICT.match(line):
+                p.ts_lines += 1
             pending.append(line)
             pending_ts = int(DIGITS.match(line, 1).group(0))
+            cur = None
             continue
         content = line[:-1] if line.endswith(b"\r") else line
         if content == b"":
-            if pending or cur is None:
-                pending.append(line)
-            else:
+            if multiline and cur is not None:
+                cur[1].append(b"")          # bash keeps it as part of the command
                 cur[2].append(line)
+            elif cur is not None:
+                cur[2].append(line)          # dropped by bash; bytes ride along
+            else:
+                pending.append(line)
             continue
-        if pending or not p.multiline or cur is None:
-            cur = [pending_ts if any(is_bash_ts(x) for x in pending) else None, [content],
-                   pending + [line]]
+        if cur is None or not multiline:
+            cur = [pending_ts, [content], pending + [line]]
             built.append(cur)
             pending = []
             pending_ts = None
         else:
             cur[1].append(content)
             cur[2].append(line)
-    if pending and not any(is_bash_ts(x) for x in pending) and built:
-        built[-1][2].extend(pending)     # trailing blank lines belong to the last entry
-        pending = []
-    entries = [[ts, b"\n".join(kl), b"\n".join(rl) + b"\n", len(kl)] for ts, kl, rl in built]
-    if pending:
-        # timestamp lines with no command after them (bash ignores them), or only blank lines
-        p.tail = b"\n".join(pending) + (b"\n" if ends_nl else b"")
-        p.tail_why = ("ends in timestamp lines with no command"
-                      if any(is_bash_ts(x) for x in pending) else "is only blank lines")
-    elif not ends_nl and entries:
-        p.tail = entries.pop()[2][:-1]
+    p.entries = [[ts, b"\n".join(kl), b"\n".join(rl) + b"\n", len(kl)] for ts, kl, rl in built]
+    nl = b"\n" if ends_nl else b""
+    if pending and any(is_bash_ts(x) for x in pending):
+        p.tail, p.tail_kind = b"\n".join(pending) + nl, "cut"
+        p.tail_why = "ends in timestamp lines with no command (cut off)"
+    elif pending and (p.entries and ends_nl):
+        p.entries[-1][2] += b"\n".join(pending) + b"\n"
+    elif pending:
+        p.tail, p.tail_kind = b"\n".join(pending) + nl, "blank"
+        p.tail_why = "ends in blank lines only"
+    elif not ends_nl and p.entries:
+        p.tail_entry = p.entries.pop()
+        p.tail, p.tail_kind = p.tail_entry[2][:-1], "open"
         p.tail_why = "has no newline at the end"
-    p.entries = entries
     return p
 
 
+def parse(data, fmt):
+    return parse_zsh(data) if fmt == "zsh" else parse_bash(data)
+
+
+def loads(data, fmt):
+    """[(time, command)] the shell itself loads from these bytes (fc -R / history -r)."""
+    if fmt == "bash":
+        return [(e[0], e[1]) for e in parse_bash(data[:data.rfind(b"\n") + 1]).entries]
+    p = parse_zsh(data)
+    got = [(e[0], e[1]) for e in p.entries]
+    if p.tail_kind == "open":
+        got.append((p.tail_entry[0], p.tail_entry[1]))
+    elif p.tail_kind == "cut" and not data.endswith(b"\n"):
+        try:
+            got.append(zsh_read(p.tail))
+        except ValueError:
+            got.append((None, p.tail))
+    return got
+
+
 ####################################################################################################
-# Format detection
+# Formats: declared (name, --format, the running shell for its own file) or proven by content
 ####################################################################################################
 
-def detect(data, path, shell_hint):
-    """(format or None, how it was decided)"""
-    z = len(ZSH_TS_M.findall(data))
-    b = len(BASH_TS_M.findall(data))
-    f = len(FISH_M.findall(data))
-    if f and f >= z and f >= b:
-        return "fish", "its '- cmd:' entries"
-    if z > b:
-        return "zsh", "its ': <epoch>:<elapsed>;' timestamp lines"
-    if b > z:
-        return "bash", "its '#<epoch>' timestamp lines"
-    why = "as many zsh as bash timestamp lines" if z else "no timestamps in it"
+def name_format(path):
     name = os.path.basename(path)
     for sh in ("zsh", "bash", "fish"):
         if f"{sh}_history" in name:
-            return sh, f"its name ({why})"
-    if shell_hint:
-        return shell_hint, f"the shell in use ({why}, no telling name)"
-    return None, "nothing in it or its name"
+            return sh
+    return None
+
+
+def looks_binary(data):
+    """Only for a file read as plain history because of --plain (no name, no timestamps)."""
+    sample = data[:1 << 20]
+    if sample:
+        ctl = sum(1 for b in sample if b < 0x20 and b not in (0x09, 0x0A, 0x0D, 0x1B))
+        if ctl * 10 > len(sample):
+            return "looks binary (more than 1 byte in 10 is a control character)"
+    return None
+
+
+OVERWHELMING = 5          # undeclared file with evidence for both: the winner needs 5:1 ...
+OVERWHELMING_MIN = 3      # ... and at least 3 lines
+
+
+class Look:
+    """One file read the way each shell (and fish) would read it, parsed on demand."""
+
+    def __init__(self, data):
+        self.data = data
+        self._p = {}
+
+    def parsed(self, fmt):
+        if fmt not in self._p:
+            self._p[fmt] = parse(self.data, fmt)
+        return self._p[fmt]
+
+    def own(self, fmt):
+        """Timestamp lines of `fmt` where `fmt` reads timestamps: zsh ': <digits>:<digits>;'
+        at the start of an entry (not inside a continued line), bash '#<digits>' lines."""
+        if not QUICK[fmt].search(self.data):
+            return 0
+        if fmt == "zsh":
+            return sum(1 for e in self.entries(fmt) if ZSH_STRICT.match(e[2]))
+        return self.parsed(fmt).ts_lines
+
+    def entries(self, fmt):
+        p = self.parsed(fmt)
+        return p.entries + ([p.tail_entry] if p.tail_entry else [])
+
+    def explained(self, fmt):
+        """(entries that get a timestamp, entries), as `fmt` reads the file (blank entries
+        not counted)."""
+        es = self.entries(fmt)
+        if fmt == "zsh":
+            return self.own("zsh"), sum(1 for e in es if e[2].strip())
+        return sum(1 for e in es if e[0] is not None), len(es)
+
+    def fish(self, fmt):
+        """(blocks, lines in blocks, non-blank lines): fish yaml blocks, a '- cmd: ' line
+        followed by '  when:', that start where `fmt` (None: any line) starts an entry."""
+        if not QUICK["fish"].search(self.data):
+            return 0, 0, 1
+        lines = split_lines(self.data)[0]
+        multiline = fmt == "bash" and bool(lines) and is_bash_ts(lines[0])
+        blocks = covered = 0
+        inside = False      # the next line continues an entry of `fmt`
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            if not inside and line.startswith(b"- cmd: ") and i + 1 < n \
+                    and lines[i + 1].startswith(b"  when:"):
+                j = i + 1
+                while j < n and lines[j].startswith(b"  "):
+                    j += 1
+                blocks += 1
+                covered += j - i
+                i = j
+                inside = multiline
+                continue
+            if fmt == "zsh":
+                inside = line.endswith(b"\\")
+            elif multiline:
+                if is_bash_ts(line):
+                    inside = False
+                elif line.strip():
+                    inside = True
+            i += 1
+        return blocks, covered, sum(1 for x in lines if x.strip())
+
+
+def foreign(look, fmt):
+    """Why the content says a file declared `fmt` is really another shell's, or None. Only
+    when the other pattern is more frequent than fmt's own AND explains at least half of the
+    file's entries as the other shell reads them."""
+    own = look.own(fmt)
+    other = "bash" if fmt == "zsh" else "zsh"
+    # cheap upper bounds first, so a normal file is parsed once (the unlocked phase is short)
+    if len(QUICK[other].findall(look.data)) > own and look.own(other) > own:
+        n_other = look.own(other)
+        got, of = look.explained(other)
+        if of and got * 2 >= of:
+            return (f"it reads as {other}: {n_other} {other} timestamp lines against {own} "
+                    f"{fmt} ones, and {got} of the {of} entries {other} would read have one")
+    if len(QUICK["fish"].findall(look.data)) <= own:
+        return None
+    blocks, covered, nonblank = look.fish(fmt)
+    if blocks > own and covered * 2 >= nonblank:
+        return f"it reads as fish: {blocks} '- cmd:' blocks make up {covered} of its {nonblank} lines"
+    return None
+
+
+def decide(path, data, declared, how, plain_fmt, what, trust=False):
+    """Format of one file: (fmt, why, Parsed). declared/how: a declaration or None.
+    plain_fmt: the format for a source with no evidence when --plain was given. trust: the
+    declaration is an explicit --format, taken as given (no content check)."""
+    if b"\x00" in data:
+        raise Refuse(f"{what} {shown(path)} contains a NUL byte; zsh stops reading there and "
+                     "bash cuts the line (strip them into a copy first: tr -d '\\000' < FILE > COPY)")
+    look = Look(data)
+    if declared == "fish":
+        raise Refuse(f"{what} {shown(path)} is a fish history (by {how}); only zsh and bash "
+                     "files can be merged")
+    if declared:
+        why = None if trust else foreign(look, declared)
+        if why:
+            raise Refuse(f"{what} {shown(path)} is declared a {declared} history (by {how}) "
+                         f"but {why}; nothing written")
+        return declared, how, look.parsed(declared)
+    zev, bev = look.own("zsh"), look.own("bash")
+    fmt = None
+    if zev and bev:
+        for f, a, b in (("zsh", zev, bev), ("bash", bev, zev)):
+            if a >= OVERWHELMING_MIN and a >= OVERWHELMING * b:
+                fmt = f
+        if fmt is None:
+            raise Refuse(f"{what} {shown(path)} has strong evidence for both zsh ({zev} lines) "
+                         f"and bash ({bev} lines), neither {OVERWHELMING} times the other; "
+                         "name it *zsh_history* or *bash_history*")
+    elif zev or bev:
+        fmt = "zsh" if zev else "bash"
+    if fmt:
+        blocks, covered, nonblank = look.fish(fmt)
+        if blocks > look.own(fmt) and covered * 2 >= nonblank:
+            raise Refuse(f"{what} {shown(path)} looks like {fmt} but reads as fish ({blocks} "
+                         "'- cmd:' blocks); only zsh and bash files can be merged")
+        n = look.own(fmt)
+        return fmt, f"its {n} {fmt} timestamp line{'s' if n != 1 else ''}", look.parsed(fmt)
+    blocks, covered, nonblank = look.fish(None)
+    if blocks and covered * 2 >= nonblank:
+        raise Refuse(f"{what} {shown(path)} is a fish history (its '- cmd:' blocks); only zsh "
+                     "and bash files can be merged")
+    if plain_fmt:
+        bad = looks_binary(data)
+        if bad:
+            raise Refuse(f"{what} {shown(path)} {bad}; it does not look like a history file")
+        return plain_fmt, "--plain", look.parsed(plain_fmt)
+    return None, "", None
 
 
 ####################################################################################################
 # Locking: zsh's own convention. Without hist_fcntl_lock zsh makes HISTFILE.LOCK a symlink to
 # '/pid-<pid>/host-<host>' and treats one older than 10 s as abandoned; with hist_fcntl_lock it
-# takes an fcntl write lock on HISTFILE. We take both, and keep the symlink's time fresh.
+# takes an fcntl write lock on HISTFILE. Both are taken, with SIGINT/TERM/HUP blocked; a signal
+# that arrives while waiting stops the wait cleanly.
 ####################################################################################################
 
 class Locks:
-    def __init__(self, lockpaths, fd_rw):
+    def __init__(self, lockpaths):
         self.lockpaths = lockpaths
-        self.fd_rw = fd_rw
         self.held = []
+        self.fd = None
         self.target = f"/pid-{os.getpid()}/host-{socket.gethostname()}"
 
-    def acquire(self):
+    @staticmethod
+    def interrupted():
+        return bool(set(signal.sigpending()) & set(SIGS))
+
+    def acquire(self, real):
         deadline = time.monotonic() + LOCK_WAIT
         for lp in self.lockpaths:
             while True:
@@ -314,7 +665,7 @@ class Locks:
                 except FileExistsError:
                     pass
                 except OSError as e:
-                    raise Refuse(f"cannot create the lock {tilde(lp)}: {e.strerror}")
+                    raise Refuse(f"cannot create the lock {shown(lp)}: {e.strerror}")
                 try:
                     st = os.lstat(lp)
                 except FileNotFoundError:
@@ -325,28 +676,24 @@ class Locks:
                     except FileNotFoundError:
                         pass
                     continue
+                if self.interrupted():
+                    raise Refuse("stopped while waiting for the lock; nothing written")
                 if time.monotonic() > deadline:
-                    raise Refuse(f"{tilde(lp)} is held by another shell; try again")
-                time.sleep(0.02)
-        if self.fd_rw is not None:
-            while True:
-                try:
-                    fcntl.lockf(self.fd_rw, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as e:
-                    if e.errno not in (errno.EACCES, errno.EAGAIN):
-                        raise Refuse(f"cannot lock the primary: {e.strerror}")
-                if time.monotonic() > deadline:
-                    raise Refuse("the primary is locked by another shell (fcntl); try again")
-                self.refresh()
-                time.sleep(0.02)
-
-    def refresh(self):
-        for lp in self.held:
+                    raise Refuse(f"{shown(lp)} is held by another shell; try again")
+                time.sleep(0.005)
+        self.fd = os.open(real, os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW)
+        while True:
             try:
-                os.utime(lp, follow_symlinks=False)
-            except OSError:
-                pass
+                fcntl.lockf(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise Refuse(f"cannot lock the primary: {e.strerror}")
+            if self.interrupted():
+                raise Refuse("stopped while waiting for the lock; nothing written")
+            if time.monotonic() > deadline:
+                raise Refuse("the primary is locked by another shell (fcntl); try again")
+            time.sleep(0.005)
 
     def release(self):
         for lp in self.held:
@@ -356,7 +703,25 @@ class Locks:
             except OSError:
                 pass
         self.held = []
-        # the fcntl lock goes with the fd, closed by the caller
+        if self.fd is not None:
+            os.close(self.fd)       # drops the fcntl lock
+            self.fd = None
+
+
+def lock_names(primary, real):
+    """PRIMARY.LOCK for the name given, each name along its symlink chain, and the real path;
+    a directory that is not writable is skipped (zsh can not lock there either)."""
+    names = []
+    p = os.path.abspath(primary)
+    for _ in range(40):
+        if p not in names:
+            names.append(p)
+        if not os.path.islink(p):
+            break
+        p = os.path.normpath(os.path.join(os.path.dirname(p), os.readlink(p)))
+    if real not in names:
+        names.append(real)
+    return [n + ".LOCK" for n in names if os.access(os.path.dirname(n), os.W_OK | os.X_OK)]
 
 
 ####################################################################################################
@@ -364,7 +729,7 @@ class Locks:
 ####################################################################################################
 
 def build(prim, sources, all_dups):
-    """(output bytes, [(new, duplicate)] per source, repeats collapsed by -a, entries written)"""
+    """(output bytes, [(new, duplicate)] per source, repeats collapsed by -a, entries)"""
     rows = []
     seq = 0
     for e in prim.entries:
@@ -373,10 +738,9 @@ def build(prim, sources, all_dups):
     seen = set((e[0], e[1]) for e in prim.entries)
     stats = []
     for src in sources:
-        p = src["parsed"]
         new = dup = 0
-        plain_here = set()
-        for e in p.entries:
+        mine = set()
+        for e in src["parsed"].entries:
             k = (e[0], e[1])
             if k in seen:
                 dup += 1
@@ -384,18 +748,14 @@ def build(prim, sources, all_dups):
             new += 1
             rows.append((e[0] is not None, e[0] or 0, seq, e))
             seq += 1
-            if e[0] is None:
-                plain_here.add(k)       # duplicates of it only count from the next file on
-            else:
-                seen.add(k)
-        seen |= plain_here
+            mine.add(k)
+        seen |= mine            # repeats inside this file are kept; later files see them
         stats.append((new, dup))
     rows.sort(key=lambda r: (r[0], r[1], r[2]))
     entries = [r[3] for r in rows]
     collapsed = 0
     if all_dups:
-        keep = []
-        latest = set()
+        keep, latest = [], set()
         for e in reversed(entries):
             if e[1] in latest:
                 collapsed += 1
@@ -410,63 +770,77 @@ def build(prim, sources, all_dups):
     return out, stats, collapsed, entries
 
 
-def bash_split_risk(entries, out):
-    """bash reads multi-line entries only when the file's first line is a timestamp."""
-    multi = [e for e in entries if len(e) > 3 and e[3] > 1]
-    if not multi:
-        return None
-    first = out.split(b"\n", 1)[0]
-    if is_bash_ts(first):
-        return None
-    return len(multi)
+def tail_loads(pdata, fmt, nprim):
+    """What the shell loads from the primary after its nprim complete entries (its unfinished
+    tail), without parsing a big primary again when it has no tail."""
+    if pdata.endswith(b"\n") and not pdata.endswith(b"\\\n") and fmt == "zsh":
+        return []
+    if fmt == "bash" and pdata.endswith(b"\n"):
+        last = pdata[:-1].rsplit(b"\n", 1)[-1]
+        if not is_bash_ts(last) and last.strip(b"\r"):
+            return []           # ends in a complete command line: no tail
+    return loads(pdata, fmt)[nprim:]
+
+
+def reads_back(out, fmt, entries, pdata, nprim):
+    """None if the shell loads from `out` exactly these entries followed by whatever it loaded
+    from the primary's unfinished tail (which stays last), else a reason. Only what the shell
+    loads counts, not which bytes belong to which entry."""
+    got = loads(out, fmt)
+    want = [(e[0], e[1]) for e in entries] + tail_loads(pdata, fmt, nprim)
+    if got != want:
+        if fmt == "bash" and not is_bash_ts(out.split(b"\n", 1)[0]) \
+                and any(e[3] > 1 for e in entries):
+            return ("the result would not start with a '#<epoch>' line, so bash would read "
+                    "its multi-line entries as separate lines (an entry without a timestamp "
+                    "would come first)")
+        n = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+        return f"{fmt} would read the result differently from entry {n + 1} on"
+    return None
 
 
 def read_source(path, prim_id):
     if path == "":
         raise Refuse("an empty file name was given")
     if not os.path.lexists(path):
-        raise Refuse(f"{path}: no such file")
+        raise Refuse(f"{shown(path)}: no such file")
     if os.path.isdir(path):
-        raise Refuse(f"{path} is a directory, not a history file")
+        raise Refuse(f"{shown(path)} is a directory, not a history file")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
     except OSError as e:
-        raise Refuse(f"cannot read {path}: {e.strerror}")
+        raise Refuse(f"cannot read {shown(path)}: {e.strerror}")
     try:
         st = os.fstat(fd)
         if (st.st_dev, st.st_ino) == prim_id:
-            raise Refuse(f"{path} is the primary itself ({os.path.realpath(path)}); "
+            raise Refuse(f"{shown(path)} is the primary itself ({shown(os.path.realpath(path))}); "
                          "a file can not be merged into itself")
         if not stat.S_ISREG(st.st_mode):
-            raise Refuse(f"{path} is not a regular file")
-        chunks = []
-        while True:
-            b = os.read(fd, 1 << 20)
-            if not b:
-                break
-            chunks.append(b)
+            raise Refuse(f"{shown(path)} is not a regular file")
+        return read_upto(fd, None)
     except OSError as e:
-        raise Refuse(f"cannot read {path}: {e.strerror}")
+        raise Refuse(f"cannot read {shown(path)}: {e.strerror}")
     finally:
         os.close(fd)
-    return b"".join(chunks)
 
 
-def parse(data, fmt):
-    return parse_zsh(data) if fmt == "zsh" else parse_bash(data)
-
-
-def read_upto(fd, size):
-    """The first `size` bytes of the file (fewer only if it is shorter now)."""
+def read_upto(fd, size, start=0):
+    """Bytes [start, size) of the file (to the end if size is None)."""
     chunks = []
-    off = 0
-    while off < size:
-        b = os.pread(fd, min(1 << 20, size - off), off)
+    off = start
+    while size is None or off < size:
+        b = os.pread(fd, (1 << 20) if size is None else min(1 << 20, size - off), off)
         if not b:
             break
         chunks.append(b)
         off += len(b)
     return b"".join(chunks)
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
 
 
 def fsync_dir(d):
@@ -477,358 +851,113 @@ def fsync_dir(d):
         os.close(dfd)
 
 
-def write_new(path, data, mode, gid, excl=True):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_EXCL if excl else os.O_TRUNC)
-    fd = os.open(path, flags, 0o600)
-    try:
-        if os.fstat(fd).st_gid != gid:
+class NewFile:
+    """The new primary, written beside it. With O_TMPFILE it has no name until just before the
+    rename, so a killed run leaves nothing behind; otherwise mkstemp (random name, O_EXCL).
+    Only a name this object created is ever removed."""
+
+    def __init__(self, pdir, base, mode, gid):
+        self.pdir, self.base = pdir, base
+        self.name = None
+        self.fd = None
+        if os.path.isdir("/proc/self/fd") and hasattr(os, "O_TMPFILE"):
             try:
-                os.fchown(fd, -1, gid)
+                self.fd = os.open(pdir, os.O_TMPFILE | os.O_WRONLY, 0o600)
             except OSError:
-                pass        # only matters for group bits, and those are dropped anyway
-        os.fchmod(fd, mode)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+                self.fd = None
+        if self.fd is None:
+            self.fd, self.name = tempfile.mkstemp(prefix=f".{base}.hist-combine-",
+                                                  suffix=".tmp", dir=pdir)
+        st = os.fstat(self.fd)
+        self.ino = (st.st_dev, st.st_ino)
+        if st.st_gid != gid:
+            try:
+                os.fchown(self.fd, -1, gid)
+            except OSError:
+                pass        # group bits are dropped anyway
+        os.fchmod(self.fd, mode)
+
+    def write(self, data):
+        write_all(self.fd, data)
+
+    def sync(self):
+        os.fsync(self.fd)
+
+    def rename_over(self, real):
+        if self.name is None:
+            while True:
+                cand = os.path.join(self.pdir, f".{self.base}.hist-combine-"
+                                    f"{os.urandom(6).hex()}.tmp")
+                try:
+                    os.link(f"/proc/self/fd/{self.fd}", cand, follow_symlinks=True)
+                    self.name = cand
+                    break
+                except FileExistsError:
+                    continue
+        fault("before-rename")
+        os.rename(self.name, real)
+        self.name = None
+
+    def discard(self):
+        if self.name is not None:
+            try:
+                st = os.lstat(self.name)
+                if (st.st_dev, st.st_ino) == self.ino:
+                    os.unlink(self.name)
+            except OSError:
+                pass
+            self.name = None
+        self.close()
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
-def clean_stale_temps(d, base):
-    """Temp files a killed earlier run left behind (its pid is gone)."""
-    pre = f".{base}.hist-combine-"
+TEMP_STALE = 600          # seconds: a temp file this old is no live merge's
+
+
+def clean_temps(pdir, base):
+    """Delete what a merge into THIS primary killed between naming its new file and the rename
+    left behind: .<base>.hist-combine-<random>.tmp in the primary's directory, only if it is
+    a regular file (not a symlink), ours, mode 0600, with no other link, and older than
+    10 minutes. Returns the names removed."""
+    pat = re.compile(r"\." + re.escape(base) + r"\.hist-combine-[0-9a-z_]+\.tmp\Z")
+    gone = []
     try:
-        names = os.listdir(d)
+        names = os.listdir(pdir)
     except OSError:
-        return
+        return gone
+    now = time.time()
     for name in names:
-        if not (name.startswith(pre) and name.endswith(".tmp")):
+        if not pat.match(name):
             continue
-        pid = name[len(pre):-4]
-        if not pid.isdigit() or int(pid) == os.getpid():
-            continue
+        path = os.path.join(pdir, name)
         try:
-            os.kill(int(pid), 0)
-            continue                # still running
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            continue
-        try:
-            os.unlink(os.path.join(d, name))
+            st = os.lstat(path)
+            if (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                    and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1
+                    and now - st.st_mtime > TEMP_STALE):
+                os.unlink(path)
+                gone.append(name)
         except OSError:
             pass
+    return gone
 
 
 def fault(point):
-    """Test hook: HIST_COMBINE_FAULT=<point> kills this process there (as kill -9 would)."""
-    if os.environ.get("HIST_COMBINE_FAULT") == point:
+    """Test hook: HIST_COMBINE_FAULT=<point> kills this process there (as kill -9 would);
+    HIST_COMBINE_FAULT=error:<point> makes it fail there with an I/O error."""
+    f = os.environ.get("HIST_COMBINE_FAULT")
+    if f == point:
         os.kill(os.getpid(), signal.SIGKILL)
-
-
-def main(argv):
-    primary_opt = None
-    histfile = None
-    dry = False
-    all_dups = False
-    shell_hint = None
-    files = []
-    i = 0
-    only_files = False
-    while i < len(argv):
-        a = argv[i]
-        if only_files:
-            files.append(a)
-        elif a == "--":
-            only_files = True
-        elif a in ("-h", "--help"):
-            sys.stdout.write(HELP)
-            return 0
-        elif a in ("-n", "--dry-run"):
-            dry = True
-        elif a in ("-a", "--all-dups"):
-            all_dups = True
-        elif a in ("-p", "--into", "--primary", "-s", "--shell", "--histfile"):
-            if i + 1 >= len(argv):
-                say(f"{a} needs a value (h merge --help)")
-                return 2
-            v = argv[i + 1]
-            i += 1
-            if a in ("-s", "--shell"):
-                if v not in ("zsh", "bash"):
-                    say(f"--shell takes zsh or bash, not '{v}'")
-                    return 2
-                shell_hint = v
-            elif a == "--histfile":
-                histfile = v
-            else:
-                primary_opt = v
-        elif a.startswith("--into=") or a.startswith("--primary="):
-            primary_opt = a.split("=", 1)[1]
-        elif a.startswith("--shell="):
-            v = a.split("=", 1)[1]
-            if v not in ("zsh", "bash"):
-                say(f"--shell takes zsh or bash, not '{v}'")
-                return 2
-            shell_hint = v
-        elif a.startswith("--histfile="):
-            histfile = a.split("=", 1)[1]
-        elif a.startswith("-") and a != "-":
-            say(f"unknown option '{a}' (h merge --help)")
-            return 2
-        else:
-            files.append(a)
-        i += 1
-
-    if not files:
-        say("name one or more history files to merge in (h merge --help)")
-        return 2
-    if primary_opt is not None:
-        primary = primary_opt
-    elif histfile:
-        primary = histfile
-    else:
-        say("no primary: pass -p PRIMARY (h passes this shell's $HISTFILE)")
-        return 2
-    if primary == "":
-        say("the primary is an empty name")
-        return 2
-
-    try:
-        return merge(primary, files, dry, all_dups, shell_hint)
-    except Refuse as e:
-        say(str(e))
-        return 1
-
-
-def merge(primary, files, dry, all_dups, shell_hint):
-    given_abs = os.path.abspath(primary)
-    if not os.path.lexists(primary):
-        raise Refuse(f"the primary {primary} does not exist; nothing to merge into "
-                     f"(create it first: install -m 600 /dev/null {primary})")
-    real = os.path.realpath(primary)
-    try:
-        st0 = os.stat(real)
-    except OSError as e:
-        raise Refuse(f"cannot use the primary {primary}: {e.strerror}")
-    if not stat.S_ISREG(st0.st_mode):
-        raise Refuse(f"the primary {primary} is not a regular file")
-    if st0.st_uid != os.geteuid():
-        raise Refuse(f"the primary {primary} belongs to another user")
-    prim_id = (st0.st_dev, st0.st_ino)
-    pdir = os.path.dirname(real)
-    base = os.path.basename(real)
-
-    # Read and check every source first; sources are only ever read
-    srcs = [{"path": f, "data": read_source(f, prim_id)} for f in files]
-    if st0.st_nlink > 1:
-        raise Refuse(f"the primary {primary} has {st0.st_nlink - 1} other hard link(s); "
-                     "rewriting it would split them apart")
-    if not dry and not os.access(pdir, os.W_OK | os.X_OK):
-        raise Refuse(f"cannot write in {pdir} (the new file is made there, then renamed); "
-                     "nothing written")
-
-    fd_rw = None
-    try:
-        fd = os.open(real, (os.O_RDONLY if dry else os.O_RDWR) | os.O_NOCTTY)
-        if not dry:
-            fd_rw = fd
-    except PermissionError:
-        try:
-            fd = os.open(real, os.O_RDONLY | os.O_NOCTTY)
-        except OSError as e:
-            raise Refuse(f"cannot read the primary {primary}: {e.strerror}")
-    except OSError as e:
-        raise Refuse(f"cannot open the primary {primary}: {e.strerror}")
-    if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != prim_id:
-        os.close(fd)
-        raise Refuse(f"{primary} was replaced while starting; nothing written, try again")
-
-    lockpaths = []
-    for lp in (given_abs + ".LOCK", real + ".LOCK"):
-        if lp not in lockpaths:
-            lockpaths.append(lp)
-    locks = Locks(lockpaths, fd_rw)
-    tmp = os.path.join(pdir, f".{base}.hist-combine-{os.getpid()}.tmp")
-    backup = None
-    made_tmp = False
-    renamed = False
-
-    def on_signal(signum, frame):
-        raise Refuse(f"stopped by signal {signum}; {primary} was not changed")
-
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, on_signal)
-
-    try:
-        if not dry:
-            clean_stale_temps(pdir, base)
-            locks.acquire()         # a dry run writes nothing, not even a lock
-        for attempt in range(MAX_ATTEMPTS):
-            locks.refresh()
-            # Read exactly the size seen now; what is appended later is carried over at the
-            # swap (a half-written last line ends up as the unfinished tail, kept last, and its
-            # rest follows it there)
-            stA = os.fstat(fd)
-            pdata = read_upto(fd, stA.st_size)
-            if len(pdata) != stA.st_size:
-                continue            # shrank while we read it
-            pfmt, pwhy = detect(pdata, primary, shell_hint)
-            if pfmt == "fish":
-                raise Refuse(f"the primary {primary} is a fish history (by {pwhy}); "
-                             "only zsh and bash files can be merged")
-            if pfmt is None:
-                raise Refuse(f"can not tell whether the primary {primary} is a zsh or a bash "
-                             "history (no timestamps, no telling name); pass --shell zsh|bash")
-            for s in srcs:
-                sfmt, swhy = detect(s["data"], s["path"], None)
-                if sfmt == "fish":
-                    raise Refuse(f"{s['path']} is a fish history (by {swhy}); "
-                                 "only zsh and bash files can be merged")
-                if sfmt is None:
-                    sfmt, swhy = pfmt, "the primary's format (no timestamps, no telling name)"
-                if sfmt != pfmt:
-                    raise Refuse(f"{s['path']} is a {sfmt} history (by {swhy}) but the primary "
-                                 f"{primary} is a {pfmt} history (by {pwhy}); only files of "
-                                 "the same shell can be merged; nothing written")
-                if "parsed" not in s:
-                    # A source's last line without a newline is read as a whole entry, as
-                    # the shells read it; only a cut entry (see parse_*) is left out
-                    d = s["data"]
-                    s["nonl"] = bool(d) and not d.endswith(b"\n")
-                    s["parsed"] = parse(d + b"\n" if s["nonl"] else d, sfmt)
-            prim = parse(pdata, pfmt)
-            locks.refresh()
-            out, stats, collapsed, entries = build(prim, srcs, all_dups)
-            added = sum(n for n, _ in stats)
-
-            report = [f"{PROG}: into {primary} ({pfmt}, {len(prim.entries)} entries"
-                      + (f"; its unfinished last entry stays last" if prim.tail is not None
-                         and prim.tail.strip() else "") + ")"]
-            for s, (new, dup) in zip(srcs, stats):
-                p = s["parsed"]
-                note = ""
-                if p.tail is not None and p.tail.strip():
-                    note = f"; skipped its unfinished last entry (the file {p.tail_why})"
-                elif s["nonl"]:
-                    note = "; its last line had no newline, one was added"
-                report.append(f"    {s['path']}: {len(p.entries)} read, {new} new, "
-                              f"{dup} duplicate{note}")
-            line = f"    result: {len(entries)} entries ({len(entries) - len(prim.entries):+d})"
-            if collapsed:
-                line += f", {collapsed} older repeats collapsed (-a)"
-            report.append(line)
-
-            if added == 0 and collapsed == 0:
-                print("\n".join(report))
-                print(f"{PROG}: nothing new; {primary} left as it was")
-                return 0
-            if pfmt == "bash":
-                risk = bash_split_risk(entries, out)
-                if risk:
-                    print("\n".join(report))
-                    raise Refuse(f"the result would not start with a '#<epoch>' line, so bash "
-                                 f"would read its {risk} multi-line entries as separate lines "
-                                 "(an entry without a timestamp would come first); nothing written")
-            mode = stat.S_IMODE(stA.st_mode) & 0o600
-            if dry:
-                print("\n".join(report))
-                print(f"{PROG}: dry run, nothing written (would back up {primary} to "
-                      f"{tilde(backup_dir())}/ and write {len(out)} bytes, mode {mode:04o})")
-                return 0
-
-            made_tmp = True
-            write_new(tmp, out, mode, stA.st_gid)
-            fault("after-temp")
-            locks.refresh()
-            backup = make_backup(real, pdata, mode, stA.st_gid)
-            fault("after-backup")
-            # Did anything touch the primary since it was read? (bash takes no lock)
-            stB = os.stat(real)
-            stF = os.fstat(fd)
-            if (stB.st_dev, stB.st_ino) != (stA.st_dev, stA.st_ino):
-                raise Refuse(f"{primary} was replaced by another program while merging; "
-                             "nothing written, try again")
-            # Pure appends (same file, the bytes we read unchanged in front) are fine: they are
-            # carried over below. Anything else (shrunk, edited in place) means merging again.
-            changed = stF.st_size < len(pdata) or (
-                stF.st_mtime_ns != stA.st_mtime_ns and read_upto(fd, len(pdata)) != pdata)
-            if changed:
-                os.unlink(tmp)
-                os.unlink(backup)
-                backup = None
-                print(f"{PROG}: {primary} changed while merging; merging again")
-                continue
-            fault("before-rename")
-            os.rename(tmp, real)
-            renamed = True
-            made_tmp = False
-            backup_kept = backup
-            backup = None           # from here on the backup is the user's
-            fsync_dir(pdir)
-            fault("after-rename")
-            carried = carry_over(fd, len(pdata), real)
-            print("\n".join(report))
-            print(f"{PROG}: backup of the old file: {tilde(backup_kept)}")
-            if carried:
-                print(f"{PROG}: {carried} bytes appended by another shell while merging "
-                      "were copied to the end, as written")
-            print(f"{PROG}: wrote {primary}")
-            return 0
-        raise Refuse(f"{primary} kept changing while merging; nothing written, try again")
-    except BaseException as exc:
-        if made_tmp:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        if backup is not None:
-            try:
-                os.unlink(backup)
-            except OSError:
-                pass
-        if isinstance(exc, OSError):
-            where = f" ({exc.filename})" if exc.filename else ""
-            if renamed:
-                raise Refuse(f"{primary} was written, but then: {exc.strerror}{where}") from exc
-            raise Refuse(f"failed: {exc.strerror}{where}; {primary} was not changed") from exc
-        raise
-    finally:
-        locks.release()
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-def carry_over(fd_old, read_len, real):
-    """Lines another writer (bash: no lock) appended to the OLD file after our last check, i.e.
-    in the instant around the rename, would be lost with it: copy them to the new file's end."""
-    total = 0
-    done = read_len
-    for _ in range(3):
-        size = os.fstat(fd_old).st_size
-        if size > done:
-            tail = b""
-            off = done
-            while off < size:
-                b = os.pread(fd_old, size - off, off)
-                if not b:
-                    break
-                tail += b
-                off += len(b)
-            wfd = os.open(real, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
-            try:
-                os.write(wfd, tail)
-                os.fsync(wfd)
-            finally:
-                os.close(wfd)
-            total += len(tail)
-            done = off
-        time.sleep(0.005)
-    return total
+    if f == "error:" + point:
+        raise OSError(errno.EIO, "test I/O error (HIST_COMBINE_FAULT)")
+    # HIST_COMBINE_PAUSE=<point>=<seconds> sleeps there (to send signals or look at locks)
+    want, _, secs = os.environ.get("HIST_COMBINE_PAUSE", "").partition("=")
+    if want == point:
+        time.sleep(float(secs or 1))
 
 
 def backup_dir():
@@ -837,24 +966,472 @@ def backup_dir():
     return os.path.join(state, "hist-combine")
 
 
+STAMP_ROOM = 24           # ".YYYYmmdd-HHMMSSZ.NNNNNN" after the stem
+
+
+def backup_stems(real):
+    """The two names a primary's backups can have: its whole path quoted (from the bytes, so
+    any file name works), and, for a path too long for that, a hash of the path with the
+    start of the file name."""
+    b = os.fsencode(real)
+    quoted = urllib.parse.quote(b, safe="")
+    hashed = ("h-" + hashlib.sha256(b).hexdigest()[:32] + "-"
+              + urllib.parse.quote(os.path.basename(b)[:40], safe=""))
+    return quoted, hashed
+
+
+def backup_stem(real, d):
+    quoted, hashed = backup_stems(real)
+    try:
+        limit = os.pathconf(d, "PC_NAME_MAX")
+    except (OSError, ValueError):
+        limit = 255
+    return quoted if len(quoted) + STAMP_ROOM <= limit else hashed
+
+
 def make_backup(real, data, mode, gid):
     d = backup_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    name = real.strip("/").replace("/", "%")
-    for n in range(1000):
-        path = os.path.join(d, f"{name}.{stamp}{'.' + str(n) if n else ''}")
+    stamp = time.strftime("%Y%m%d-%H%M%SZ", time.gmtime())
+    stem = backup_stem(real, d)
+    for n in range(10000):
+        path = os.path.join(d, f"{stem}.{stamp}{'.' + str(n) if n else ''}")
         try:
-            write_new(path, data, mode, gid)
-            fsync_dir(d)
-            return path
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
             continue
-    raise Refuse(f"cannot make a backup name in {d}")
+        try:
+            if os.fstat(fd).st_gid != gid:
+                try:
+                    os.fchown(fd, -1, gid)
+                except OSError:
+                    pass
+            os.fchmod(fd, mode)
+            write_all(fd, data)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            os.unlink(path)
+            raise
+        os.close(fd)
+        fsync_dir(d)
+        return path
+    raise Refuse(f"cannot make a backup name in {shown(d)}")
+
+
+def prune_backups(real, keep, current):
+    """Delete all but the newest `keep` backups of this primary made by this tool (named
+    <stem>.<YYYYmmdd-HHMMSS>[Z][.<n>] for either stem, regular files of ours); never
+    `current`. Newest by modification time, then name."""
+    d = backup_dir()
+    pat = re.compile("(?:" + "|".join(re.escape(s) for s in backup_stems(real))
+                     + r")\.(\d{8}-\d{6})Z?(?:\.(\d+))?\Z")
+    found = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    for name in names:
+        m = pat.match(name)
+        if not m:
+            continue
+        path = os.path.join(d, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            continue
+        found.append(((st.st_mtime_ns, m.group(1), int(m.group(2) or 0)), path))
+    found.sort(reverse=True)
+    others = [p for _, p in found if p != current]
+    removed = 0
+    for path in others[max(keep - 1, 0):]:
+        try:
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def main(argv):
+    opts = {"primary": None, "histfile": None, "dry": False, "all_dups": False,
+            "shell": None, "format": None, "plain": False, "keep": None}
+    files = []
+    i = 0
+    only_files = False
+    valued = {"-p": "primary", "--into": "primary", "--primary": "primary",
+              "-s": "shell", "--shell": "shell", "--histfile": "histfile",
+              "--format": "format", "--keep-backups": "keep"}
+    while i < len(argv):
+        a = argv[i]
+        if only_files:
+            files.append(a)
+        elif a == "--":
+            only_files = True
+        elif a in ("-h", "--help"):
+            emit(HELP.rstrip("\n"))
+            return 0
+        elif a in ("-n", "--dry-run"):
+            opts["dry"] = True
+        elif a in ("-a", "--all-dups"):
+            opts["all_dups"] = True
+        elif a == "--plain":
+            opts["plain"] = True
+        elif a in valued or (a.startswith("--") and a.split("=", 1)[0] in valued and "=" in a):
+            if "=" in a and a.startswith("--"):
+                a, v = a.split("=", 1)
+            else:
+                if i + 1 >= len(argv):
+                    say(f"{a} needs a value (h merge --help)")
+                    return 2
+                v = argv[i + 1]
+                i += 1
+            opts[valued[a]] = v
+        elif a.startswith("-") and a != "-":
+            say(f"unknown option '{shown(a)}' (h merge --help)")
+            return 2
+        else:
+            files.append(a)
+        i += 1
+    for k in ("shell", "format"):
+        if opts[k] is not None and opts[k] not in ("zsh", "bash"):
+            say(f"--{k} takes zsh or bash, not '{shown(opts[k])}'")
+            return 2
+    keep = opts["keep"] if opts["keep"] is not None else \
+        os.environ.get("HIST_COMBINE_KEEP_BACKUPS", str(KEEP_DEFAULT))
+    if not str(keep).isdigit() or int(keep) < 1:
+        say(f"backups to keep must be a number of at least 1, not '{shown(keep)}'")
+        return 2
+    opts["keep"] = int(keep)
+    if not files:
+        say("name one or more history files to merge in (h merge --help)")
+        return 2
+    if opts["primary"] is None:
+        if not opts["histfile"]:
+            say("no primary: pass -p PRIMARY (h passes this shell's $HISTFILE)")
+            return 2
+        opts["primary"] = opts["histfile"]
+    if opts["primary"] == "":
+        say("the primary is an empty name")
+        return 2
+    try:
+        return merge(opts, files)
+    except Refuse as e:
+        say(str(e))
+        return 1
+    except AfterRename as e:
+        say(str(e))
+        return 3
+
+
+def primary_format(opts, primary, real, prim_id, pdata):
+    nf = name_format(primary) or name_format(real)
+    declared, how = None, ""
+    own = False
+    if opts["histfile"]:
+        try:
+            hs = os.stat(opts["histfile"])
+            own = (hs.st_dev, hs.st_ino) == prim_id
+        except OSError:
+            pass
+    claims = []
+    if nf:
+        claims.append((nf, "its name"))
+    if opts["format"]:
+        claims.append((opts["format"], "--format"))
+    if own and opts["shell"]:
+        claims.append((opts["shell"], "being this " + opts["shell"] + " shell's HISTFILE"))
+    for f, h in claims:
+        if declared and f != declared:
+            raise Refuse(f"the primary {shown(primary)} is declared {declared} (by {how}) and "
+                         f"{f} (by {h}); nothing written")
+        if not declared:
+            declared, how = f, h
+    if not declared:
+        # never guessed from content: a plain zsh history with '#5' command lines reads
+        # exactly like a bash history, and a wrong guess would reorder the primary
+        raise Refuse(f"the primary {shown(primary)} has no history file name, so its format is "
+                     "not guessed from its content; add --format zsh or --format bash "
+                     "(h merge --format zsh -p ...); nothing written")
+    fmt, why, parsed = decide(primary, pdata, declared, how, None, "the primary",
+                              trust=bool(opts["format"]))
+    return fmt, why, parsed
+
+
+def merge(opts, files):
+    primary = opts["primary"]
+    dry = opts["dry"]
+    if not os.path.lexists(primary):
+        raise Refuse(f"the primary {shown(primary)} does not exist; nothing to merge into "
+                     f"(create it first: install -m 600 /dev/null {shown(primary)})")
+    real = os.path.realpath(primary)
+    try:
+        st0 = os.stat(real)
+    except OSError as e:
+        raise Refuse(f"cannot use the primary {shown(primary)}: {e.strerror}")
+    if not stat.S_ISREG(st0.st_mode):
+        raise Refuse(f"the primary {shown(primary)} is not a regular file")
+    if st0.st_uid != os.geteuid():
+        raise Refuse(f"the primary {shown(primary)} belongs to another user")
+    if not st0.st_mode & stat.S_IWUSR:
+        raise Refuse(f"the primary {shown(primary)} is read-only (mode "
+                     f"{stat.S_IMODE(st0.st_mode):04o}); make it writable first if you mean it")
+    prim_id = (st0.st_dev, st0.st_ino)
+    pdir = os.path.dirname(real)
+    base = os.path.basename(real)
+    srcs = [{"path": f, "data": read_source(f, prim_id)} for f in files]
+    if st0.st_nlink > 1:
+        raise Refuse(f"the primary {shown(primary)} has {st0.st_nlink - 1} other hard link(s); "
+                     "rewriting it would split them apart")
+    if not dry and not os.access(pdir, os.W_OK | os.X_OK):
+        raise Refuse(f"cannot write in {shown(pdir)} (the new file is made there, then "
+                     "renamed); nothing written")
+
+    if not dry:
+        gone = clean_temps(pdir, base)
+        if gone:
+            say(f"removed {len(gone)} temp file{'s' if len(gone) > 1 else ''} a killed merge "
+                f"left beside the primary: {', '.join(shown(g) for g in gone)}")
+
+    def on_signal(signum, frame):
+        raise Refuse(f"stopped by signal {signum}; {shown(primary)} was not changed")
+
+    for sig in SIGS:
+        signal.signal(sig, on_signal)
+
+    note = None
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            fd = os.open(real, os.O_RDONLY | os.O_NOCTTY | os.O_NOFOLLOW)
+        except OSError as e:
+            raise Refuse(f"cannot read the primary {shown(primary)}: {e.strerror}")
+        newfile = None
+        backup = None
+        locks = None
+        blocked = False
+        renamed = False
+        try:
+            stA = os.fstat(fd)
+            pdata = read_upto(fd, stA.st_size)
+            if len(pdata) != stA.st_size:
+                continue
+            prim_id = (stA.st_dev, stA.st_ino)
+            pfmt, pwhy, prim = primary_format(opts, primary, real, prim_id, pdata)
+            for s in srcs:
+                nf = name_format(s["path"])
+                sfmt, swhy, sp = decide(s["path"], s["data"], nf, "its name",
+                                        pfmt if opts["plain"] else None, "the file")
+                if sfmt is None:
+                    raise Refuse(f"{shown(s['path'])} has no timestamps and no history file "
+                                 f"name, so it may not be a history at all; pass --plain to "
+                                 f"read it as plain {pfmt} history")
+                if sfmt != pfmt:
+                    raise Refuse(f"{shown(s['path'])} is a {sfmt} history (by {swhy}) but the "
+                                 f"primary {shown(primary)} is a {pfmt} history (by {pwhy}); only "
+                                 "files of the same shell can be merged; nothing written")
+                if sp.bad:
+                    raise Refuse(f"{shown(s['path'])} has {sp.bad}; nothing written")
+                s["parsed"] = sp
+                s["took"] = sp.tail_kind == "open"
+                if s["took"]:
+                    # zsh reads such a line, bash does not; a file being merged in is not being
+                    # written by a shell, so its last entry is taken, with a newline
+                    sp.entries.append(sp.tail_entry)
+            if prim.bad:
+                raise Refuse(f"the primary {shown(primary)} has {prim.bad}; nothing written")
+            out, stats, collapsed, entries = build(prim, srcs, opts["all_dups"])
+            added = sum(n for n, _ in stats)
+
+            report = [f"{PROG}: into {shown(primary)} ({pfmt}, by {pwhy}; "
+                      f"{len(prim.entries)} entries"
+                      + ("; its unfinished last entry stays last" if prim.tail is not None
+                         and prim.tail.strip() else "") + ")"]
+            for s, (new, dup) in zip(srcs, stats):
+                p = s["parsed"]
+                extra = ""
+                if s["took"]:
+                    extra = "; its last entry has no newline at the end: taken, with one added"
+                elif p.tail is not None and p.tail.strip():
+                    extra = f"; skipped its unfinished last entry (the file {p.tail_why})"
+                report.append(f"    {shown(s['path'])}: {len(p.entries)} read, {new} new, "
+                              f"{dup} duplicate{extra}")
+            line = f"    result: {len(entries)} entries ({len(entries) - len(prim.entries):+d})"
+            if collapsed:
+                line += f", {collapsed} older repeats collapsed (-a)"
+            report.append(line)
+            if note:
+                report.insert(0, note)
+            if added == 0 and collapsed == 0:
+                emit("\n".join(report))
+                say(f"nothing new; {shown(primary)} left as it was")
+                return 0
+            why = reads_back(out, pfmt, entries, pdata, len(prim.entries))
+            if why:
+                emit("\n".join(report))
+                raise Refuse(f"{why}; nothing written")
+            mode = stat.S_IMODE(stA.st_mode) & 0o600
+            if dry:
+                emit("\n".join(report))
+                say(f"dry run, nothing written (would back up {shown(primary)} to "
+                    f"{shown(tilde(backup_dir()))}/ and write {len(out)} bytes, mode {mode:04o})")
+                return 0
+
+            # Phase 1, no lock: the new file and the backup
+            newfile = NewFile(pdir, base, mode, stA.st_gid)
+            newfile.write(out)
+            newfile.sync()          # the big fsync happens here, outside the lock
+            fault("after-temp")
+            backup = make_backup(real, pdata, mode, stA.st_gid)
+            fault("after-backup")
+
+            # Phase 2, locked, signals held back until the end
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)
+            blocked = True
+            locks = Locks(lock_names(primary, real))
+            locks.acquire(real)
+            t0 = time.monotonic()
+            cur = os.fstat(locks.fd)
+            if (cur.st_dev, cur.st_ino) != (stA.st_dev, stA.st_ino):
+                note = f"{PROG}: {shown(primary)} was replaced meanwhile (another merge?); merged again"
+                continue
+            stF = os.fstat(fd)
+            if stF.st_size < len(pdata) or (
+                    stF.st_mtime_ns != stA.st_mtime_ns and
+                    read_upto(fd, len(pdata), max(0, len(pdata) - TAIL_CHECK))
+                    != pdata[max(0, len(pdata) - TAIL_CHECK):]):
+                note = f"{PROG}: {shown(primary)} was edited meanwhile; merged again"
+                continue
+            done = stF.st_size
+            carried = read_upto(fd, done, len(pdata))
+            if carried:
+                newfile.write(carried)
+            newfile.sync()
+            fault("in-lock")
+            newfile.rename_over(real)
+            renamed = True
+
+            # Phase 3. Every step runs even if an earlier one failed; failures give exit 3.
+            failed = []
+
+            def step(what, fn, *args, default=None):
+                try:
+                    return fn(*args)
+                except OSError as e:
+                    where = f" ({shown(e.filename)})" if e.filename else ""
+                    failed.append(f"{what}: {e.strerror}{where}")
+                    return default
+
+            def sync_dir():
+                fault("dir-sync")
+                fsync_dir(pdir)
+
+            step("syncing the directory", sync_dir)
+            locks.release()
+            held_ms = (time.monotonic() - t0) * 1000
+            fault("after-rename")
+            # a bash that opened the old file just before the rename
+            late = step("copying late appends", carry_late, fd, newfile, done, POLL_AFTER,
+                        default=(0, done))
+            carried_n = len(carried) + late[0]
+            removed = step("removing older backups", prune_backups, real, opts["keep"], backup,
+                           default=0)
+            emit("\n".join(report))
+            say(f"backup of the old file: {shown(tilde(backup))}"
+                + (f" ({removed} older backups of it removed, {opts['keep']} kept)"
+                   if removed else ""))
+            if carried_n:
+                say(f"{carried_n} bytes another shell appended while merging were "
+                    "copied to the end, as written")
+            if os.environ.get("HIST_COMBINE_TIMING"):
+                say(f"lock held {held_ms:.1f} ms")
+            more = step("copying late appends", carry_late, fd, newfile, late[1], 0,
+                        default=(0, late[1]))
+            if more[0]:
+                say(f"{more[0]} more bytes reached the old file after the watch and "
+                    "were copied too; anything later than this is lost")
+            say(f"wrote {shown(primary)}")
+            pend = set(signal.sigpending()) & set(SIGS)
+            if pend:
+                for sig in SIGS:
+                    signal.signal(sig, signal.SIG_IGN)
+                say(f"interrupted (signal {min(pend)}) after the new file was in "
+                    "place; the merge was finished first")
+            if failed:
+                raise AfterRename(f"{shown(primary)} was merged and written, but then "
+                                  + "; ".join(dict.fromkeys(failed)))
+            return 0
+        except OSError as e:
+            where = f" ({shown(e.filename)})" if e.filename else ""
+            if renamed:
+                raise AfterRename(f"{shown(primary)} was merged and written, but then: "
+                                  f"{e.strerror}{where}")
+            raise Refuse(f"failed: {e.strerror}{where}; {shown(primary)} was not changed")
+        except ValueError as e:
+            raise Refuse(f"{e}; nothing written")
+        finally:
+            if locks is not None:
+                locks.release()
+            if not renamed:
+                if newfile is not None:
+                    newfile.discard()
+                if backup is not None:
+                    try:
+                        os.unlink(backup)
+                    except OSError:
+                        pass
+            elif newfile is not None:
+                newfile.close()
+            os.close(fd)
+            if blocked and not renamed:
+                pend = set(signal.sigpending()) & set(SIGS)
+                if pend:
+                    for sig in SIGS:
+                        signal.signal(sig, signal.SIG_IGN)
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGS)
+                    say(f"stopped by signal {min(pend)}; {shown(primary)} was not changed")
+                    sys.exit(1)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGS)
+    raise Refuse(f"{shown(primary)} kept being replaced while merging; nothing written, try again")
+
+
+def carry_late(fd_old, newfile, done, window):
+    """Copy what reaches the OLD file (still open as fd_old) after `done`, for `window` s,
+    to the end of the new file, through an O_APPEND handle so it can not overwrite a line
+    another shell appended to the new file meanwhile. Returns (bytes copied, new done)."""
+    total = 0
+    end = time.monotonic() + window
+    afd = None
+    try:
+        while True:
+            size = os.fstat(fd_old).st_size
+            if size > done:
+                tail = read_upto(fd_old, size, done)
+                if afd is None:
+                    afd = os.open(f"/proc/self/fd/{newfile.fd}", os.O_WRONLY | os.O_APPEND) \
+                        if newfile.fd is not None else None
+                if afd is not None:
+                    write_all(afd, tail)
+                    os.fsync(afd)
+                total += len(tail)
+                done += len(tail)
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.005)
+    finally:
+        if afd is not None:
+            os.close(afd)
+    return total, done
 
 
 if __name__ == "__main__":
+    std_fds()
+    status = main(sys.argv[1:])
+    emit_end = getattr(sys.stdout, "flush", None)
     try:
-        sys.exit(main(sys.argv[1:]))
-    except BrokenPipeError:
-        sys.exit(1)
+        if emit_end:
+            emit_end()
+    except (OSError, ValueError):
+        emit("")            # marks the output lost and points fd 1 at /dev/null
+    sys.exit(status)
