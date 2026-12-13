@@ -197,6 +197,8 @@
 !.local/share/passgen/build-wordlist.sh
 !.local/share/passgen/test_passgen.py
 !.local/share/passgen/test_popup.py
+!.local/share/hist-combine/
+!.local/share/hist-combine/test_hist_combine.sh
 !.local/share/bw-tools/
 !.local/share/bw-tools/export-password-from-env.cjs
 !.local/share/bw-tools/test_bw_tools.py
