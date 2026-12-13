@@ -314,13 +314,20 @@ _h_merge() {
             return 1
         fi
     fi
+    # history -a with a relative HISTFILE would create one in the current directory
+    if [[ -n "${HISTFILE}" && "${HISTFILE}" != /* ]]; then
+        echo "h merge: HISTFILE is a relative path (${HISTFILE}); set it to an absolute one first"
+        return 1
+    fi
     local before after ret
     history -a
     before="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
     "${combine}" --shell bash --histfile "${HISTFILE:-}" "$@"
     ret=$?
     after="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
-    if (( ret == 0 )) && [[ -n "${before}" && "${before}" != "${after}" ]]; then
+    # Replaced (new inode), whatever the exit status: a merge interrupted after its rename
+    # is still a merge
+    if [[ -n "${before}" && -n "${after}" && "${before}" != "${after}" ]]; then
         history -c
         history -r "${HISTFILE}"
         echo "(this shell's history list was reloaded from ${HISTFILE})"
@@ -345,7 +352,7 @@ USAGE:
                              to any history file until you swap back
     h b|back                 undo the last swap (commands typed while swapped are discarded)
     h f|file                 list each shell's current history file (and swap/pin status)
-    h m|merge [-n] [-a] [-p primary] <file> [<file>...]
+    h m|merge [-n] [-a] [--plain] [--format zsh|bash] [-p primary] <file> [<file>...]
                              merge other bash history files into this shell's history file
                              (or into primary); -n shows the counts only; h merge --help
     h h|help | -h | --help   show this help message
@@ -361,6 +368,9 @@ Notes:
     .bash_history, .fish_history in a directory, or files named like that, or shell:path.
     h merge only reads the files given, backs the primary up first and reloads this
     shell's list when it rewrote this shell's file; other running shells keep their list.
+    Other bash shells on that file then read its last N entries again (history -n counts
+    lines; N = entries the merge added), so they show those twice in memory until
+    'history -c; history -r' or a new shell (h merge --help, "Other running shells").
     The subcommand words and letters are reserved; to search one literally: h '(swap)'
 
 Current history files:

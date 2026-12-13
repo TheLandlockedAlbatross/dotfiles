@@ -289,13 +289,25 @@ _h_rm() {
 # with ~/.config/shell/hist-combine, which does the reading, ordering, backup and the atomic
 # swap under zsh's own HISTFILE.LOCK (see hist-combine --help). Entries not yet on disk are
 # flushed first (fc -AI; a no-op with INC_APPEND_HISTORY). If this shell's HISTFILE was
-# rewritten (its inode changed), the list in memory is dropped (HISTSIZE=0 keeps only the
-# newest entry, this h merge line) and read back with fc -R, so h and the history keys show
-# the merged list. Every entry is already on disk then, so exit appends nothing twice.
+# replaced (its inode changed; whatever the exit status, as a merge interrupted after its
+# rename is still a merge), the list in memory is dropped (HISTSIZE=0 keeps only the newest
+# entry, this h merge line) and read back with fc -R, so h and the history keys show the
+# merged list. Every entry is already on disk then, so exit appends nothing twice. Without
+# HIST_IGNORE_ALL_DUPS the kept h merge line is also read back from the file, so the list in
+# memory shows it twice (the file has it once); with SHARE_HISTORY as well, the next prompt's
+# share read starts over (its place in the old file is gone) and takes again every entry not
+# older than the last one it read: the h merge line up to three times, other recent lines
+# twice. A -p primary without a history file name needs --format zsh|bash (passed through).
+# HIST_IGNORE_ALL_DUPS, set by _hist_apply_settings, avoids both. --shell only declares the
+# format of this shell's own HISTFILE to hist-combine; other files are judged by name and content.
 _h_merge() {
     local combine="${HOME}/.config/shell/hist-combine"
     if [[ ! -x "${combine}" ]]; then
         echo "h merge: ${combine} is missing or not executable"
+        return 1
+    fi
+    if [[ -n "${HISTFILE}" && "${HISTFILE}" != /* ]]; then
+        echo "h merge: HISTFILE is a relative path (${HISTFILE}); set it to an absolute one first"
         return 1
     fi
     local before after keep ret
@@ -304,7 +316,7 @@ _h_merge() {
     "${combine}" --shell zsh --histfile "${HISTFILE:-}" "$@"
     ret=$?
     after="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
-    if (( ret == 0 )) && [[ -n "${before}" && "${before}" != "${after}" ]]; then
+    if [[ -n "${before}" && -n "${after}" && "${before}" != "${after}" ]]; then
         keep="${HISTSIZE}"
         HISTSIZE=0
         HISTSIZE="${keep}"
@@ -331,7 +343,7 @@ USAGE:
                              swapped zsh file immediately
     h b|back                 undo the last swap (back to the previous file)
     h f|file                 list each shell's current history file (and swap/pin status)
-    h m|merge [-n] [-a] [-p primary] <file> [<file>...]
+    h m|merge [-n] [-a] [--plain] [--format zsh|bash] [-p primary] <file> [<file>...]
                              merge other zsh history files into this shell's history file
                              (or into primary); -n shows the counts only; h merge --help
     h h|help | -h | --help   show this help message
@@ -347,6 +359,10 @@ Notes:
     .bash_history, .fish_history in a directory, or files named like that, or shell:path.
     h merge only reads the files given, backs the primary up first and reloads this
     shell's list when it rewrote this shell's file; other running shells keep their list.
+    Without hist_ignore_all_dups (set here) the h merge line can show up to three times and
+    other recent lines twice when share_history is on (the h merge line twice without
+    share_history); the file has each once. Other zsh shells with share_history and
+    without hist_ignore_all_dups show recent lines twice too (h merge --help).
     The subcommand words and letters are reserved; to search one literally: h '(swap)'
 
 Current history files:
