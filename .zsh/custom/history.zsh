@@ -12,7 +12,8 @@
 #       global: always ~/.zsh_history
 #
 # `h help` lists the h subcommands (swap/back: switch to the history files found in a
-# directory, remove to delete entries, file for status; each has a single-letter alias);
+# directory, remove to delete entries, merge to fold other zsh history files into this one via
+# ~/.config/shell/hist-combine, file for status; each has a single-letter alias);
 # `hh` creates local history files for every installed shell and switches HISTFILE for real.
 # Ctrl+R fzf-searches the same merged shell-tagged view (zsh-only in shell mode), read-only:
 # picking an entry just puts it on the command line.
@@ -284,6 +285,35 @@ _h_rm() {
     return 0
 }
 
+# h merge: merge other zsh history files into this shell's HISTFILE (or into the -p primary)
+# with ~/.config/shell/hist-combine, which does the reading, ordering, backup and the atomic
+# swap under zsh's own HISTFILE.LOCK (see hist-combine --help). Entries not yet on disk are
+# flushed first (fc -AI; a no-op with INC_APPEND_HISTORY). If this shell's HISTFILE was
+# rewritten (its inode changed), the list in memory is dropped (HISTSIZE=0 keeps only the
+# newest entry, this h merge line) and read back with fc -R, so h and the history keys show
+# the merged list. Every entry is already on disk then, so exit appends nothing twice.
+_h_merge() {
+    local combine="${HOME}/.config/shell/hist-combine"
+    if [[ ! -x "${combine}" ]]; then
+        echo "h merge: ${combine} is missing or not executable"
+        return 1
+    fi
+    local before after keep ret
+    [[ -n "${HISTFILE}" ]] && fc -AI "${HISTFILE}" 2>/dev/null
+    before="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
+    "${combine}" --shell zsh --histfile "${HISTFILE:-}" "$@"
+    ret=$?
+    after="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
+    if (( ret == 0 )) && [[ -n "${before}" && "${before}" != "${after}" ]]; then
+        keep="${HISTSIZE}"
+        HISTSIZE=0
+        HISTSIZE="${keep}"
+        fc -R "${HISTFILE}"
+        echo "(this shell's history list was reloaded from ${HISTFILE})"
+    fi
+    return ${ret}
+}
+
 # fc aliases
 h_func() {
     usage() {
@@ -301,6 +331,9 @@ USAGE:
                              swapped zsh file immediately
     h b|back                 undo the last swap (back to the previous file)
     h f|file                 list each shell's current history file (and swap/pin status)
+    h m|merge [-n] [-a] [-p primary] <file> [<file>...]
+                             merge other zsh history files into this shell's history file
+                             (or into primary); -n shows the counts only; h merge --help
     h h|help | -h | --help   show this help message
 
 Mode (HISTORY_MODE_ZSH, then HISTORY_MODE; default agnostic):
@@ -312,6 +345,8 @@ Notes:
     h swap is the temporary counterpart of hh (which creates local history files for every
     installed shell and switches HISTFILE until hh in ~). Swap targets: .zsh_history,
     .bash_history, .fish_history in a directory, or files named like that, or shell:path.
+    h merge only reads the files given, backs the primary up first and reloads this
+    shell's list when it rewrote this shell's file; other running shells keep their list.
     The subcommand words and letters are reserved; to search one literally: h '(swap)'
 
 Current history files:
@@ -326,6 +361,7 @@ EOF
         r|rm|remove) shift; _h_rm "$@"; return $? ;;
         s|swap)      shift; _h_swap "$@"; return $? ;;
         b|back)      _h_back; return $? ;;
+        m|merge)     shift; _h_merge "$@"; return $? ;;
         f|file) _h_files; return 0 ;;
     esac
     local -a _h_specs

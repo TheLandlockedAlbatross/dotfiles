@@ -12,7 +12,8 @@
 #       global: always ~/.bash_history
 #
 # `h help` lists the h subcommands (swap/back: read-only switch to the history files found in a
-# directory, remove to delete entries, file for status; each has a single-letter alias);
+# directory, remove to delete entries, merge to fold other bash history files into this one via
+# ~/.config/shell/hist-combine, file for status; each has a single-letter alias);
 # `hh` creates local history files for every installed shell and switches HISTFILE for real.
 # Ctrl+R fzf-searches the same merged shell-tagged view (bash-only in shell mode), read-only:
 # picking an entry just puts it on the command line.
@@ -286,6 +287,47 @@ _h_rm() {
     return 0
 }
 
+# h merge: merge other bash history files into this shell's HISTFILE (or into the -p primary)
+# with ~/.config/shell/hist-combine, which does the reading, ordering, backup and the atomic
+# swap (see hist-combine --help). This session's lines are flushed first (history -a, which
+# also saves this h merge line). If this shell's HISTFILE was rewritten (its inode changed),
+# the list in memory is replaced: history -c also zeroes the count of lines typed this
+# session, and history -r reads the merged file and records its length, so the
+# PROMPT_COMMAND history -a/-n and the append at exit add nothing twice. While h swap holds
+# HISTFILE at /dev/null there is no file of this shell to merge into: -p is required.
+_h_merge() {
+    local combine="${HOME}/.config/shell/hist-combine"
+    if [[ ! -x "${combine}" ]]; then
+        echo "h merge: ${combine} is missing or not executable"
+        return 1
+    fi
+    if [[ -n "${_h_swap_view:-}" ]]; then
+        local arg named=0
+        for arg in "$@"; do
+            [[ "${arg}" == "--" ]] && break
+            case "${arg}" in
+                -p|--into|--primary|--into=*|--primary=*|-h|--help) named=1 ;;
+            esac
+        done
+        if (( ! named )); then
+            echo "h merge: this shell is swapped read-only (nothing is saved); 'h back' first, or name the primary with -p"
+            return 1
+        fi
+    fi
+    local before after ret
+    history -a
+    before="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
+    "${combine}" --shell bash --histfile "${HISTFILE:-}" "$@"
+    ret=$?
+    after="$(command stat -L -c '%d:%i' -- "${HISTFILE}" 2>/dev/null)"
+    if (( ret == 0 )) && [[ -n "${before}" && "${before}" != "${after}" ]]; then
+        history -c
+        history -r "${HISTFILE}"
+        echo "(this shell's history list was reloaded from ${HISTFILE})"
+    fi
+    return ${ret}
+}
+
 # history aliases
 h_func() {
     usage() {
@@ -303,6 +345,9 @@ USAGE:
                              to any history file until you swap back
     h b|back                 undo the last swap (commands typed while swapped are discarded)
     h f|file                 list each shell's current history file (and swap/pin status)
+    h m|merge [-n] [-a] [-p primary] <file> [<file>...]
+                             merge other bash history files into this shell's history file
+                             (or into primary); -n shows the counts only; h merge --help
     h h|help | -h | --help   show this help message
 
 Mode (HISTORY_MODE_BASH, then HISTORY_MODE; default agnostic):
@@ -314,6 +359,8 @@ Notes:
     h swap is the read-only counterpart of hh (which creates local history files for every
     installed shell and switches HISTFILE for real). Swap targets: .zsh_history,
     .bash_history, .fish_history in a directory, or files named like that, or shell:path.
+    h merge only reads the files given, backs the primary up first and reloads this
+    shell's list when it rewrote this shell's file; other running shells keep their list.
     The subcommand words and letters are reserved; to search one literally: h '(swap)'
 
 Current history files:
@@ -328,6 +375,7 @@ EOF
         r|rm|remove) shift; _h_rm "$@"; return $? ;;
         s|swap)      shift; _h_swap "$@"; return $? ;;
         b|back)      _h_back; return $? ;;
+        m|merge)     shift; _h_merge "$@"; return $? ;;
         f|file) _h_files; return 0 ;;
     esac
     local _h_specs
