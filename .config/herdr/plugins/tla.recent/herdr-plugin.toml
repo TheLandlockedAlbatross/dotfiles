@@ -22,6 +22,12 @@ contexts = ["global"]
 command = ["python3", "recent.py", "ctx"]
 
 [[actions]]
+id = "pilots"
+title = "Agents panel: pilots only / all chats"
+contexts = ["global"]
+command = ["python3", "recent.py", "pilots"]
+
+[[actions]]
 id = "on"
 title = "Recent mode on"
 contexts = ["global"]
@@ -53,6 +59,7 @@ command = ["python3", "recent.py", "event"]
 on = "tab.focused"
 command = ["python3", "recent.py", "event"]
 
+# The pilots filter follows renames ("pilot ..." titles) through the same hook.
 [[events]]
 on = "tab.created"
 command = ["python3", "recent.py", "event"]

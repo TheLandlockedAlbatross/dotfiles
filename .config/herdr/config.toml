@@ -89,6 +89,13 @@ type = "plugin_action"
 command = "tla.recent.ctx"
 description = "toggle context-size sort"
 
+# Agents panel of this session: pilots only (default) or every chat
+[[keys.command]]
+key = "prefix+shift+a"
+type = "plugin_action"
+command = "tla.recent.pilots"
+description = "toggle pilots-only agents panel"
+
 [ui]
 accent = "blue"
 
