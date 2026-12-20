@@ -165,6 +165,50 @@ def describe(session_id, working):
             "since": int(now - os.path.getmtime(path))}
 
 
+def describe_pi(path, working):
+    """The same for a pi chat (local model), whose session file herdr reports by path."""
+    now = time.time()
+    try:
+        lines = tail_lines(path)
+    except OSError:
+        return {}
+    head = said = ""
+    began = None
+    for raw in reversed(lines):
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        m = row.get("message") or {}
+        if row.get("type") != "message":
+            continue
+        if m.get("role") == "user":
+            began = stamp(row)
+            break
+        if m.get("role") != "assistant":
+            continue
+        for block in reversed(m.get("content") or []):
+            got = ""
+            if block.get("type") == "toolCall":
+                a = block.get("arguments") or {}
+                val = str(a.get("path") or a.get("command") or a.get("pattern") or "")
+                got = clean(f"{block.get('name', '')} {os.path.basename(val) if a.get('path') else val}")
+            elif block.get("type") == "text":
+                got = clean(block.get("text") or "")
+                said = said or got
+            head = head or got
+    ctx = ""
+    for raw in reversed(lines):
+        if '"totalTokens"' in raw:
+            try:
+                ctx = f"{json.loads(raw)['message']['usage']['totalTokens'] // 1000}K"
+            except (ValueError, KeyError, TypeError):
+                pass
+            break
+    return {"headline": head or said, "workers": [], "elapsed": int(now - began) if began and working else None,
+            "since": int(now - os.path.getmtime(path)), "ctx": ctx}
+
+
 SGR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SPIN = re.compile(r"^\W{1,3}\s*([A-Z][A-Za-zé'-]+)…\s*(?:\((.*)\))?\s*$")
 DONE = re.compile(r"^\W{1,3}\s*([A-Z][A-Za-zé'-]+) for ((?:\d+[hms]\s*)+)")
@@ -198,15 +242,17 @@ def spinner(name, session=None):
 
 def row_of(a, session=None):
     sid = ((a.get("agent_session") or {}).get("value")) or ""
+    pi = a.get("agent") == "pi"
     try:
-        info = describe(sid, a.get("agent_status") == "working") if sid else {}
+        info = (describe_pi(sid, a.get("agent_status") == "working") if pi
+                else describe(sid, a.get("agent_status") == "working")) if sid else {}
     except Exception:
         info = {}
     target = a.get("name") or a.get("pane_id") or ""
     return {"name": a.get("name", ""), "status": a.get("agent_status", ""),
-            "ctx": (a.get("tokens") or {}).get("ctx", ""), "headline": info.get("headline", ""),
+            "ctx": info.get("ctx") or (a.get("tokens") or {}).get("ctx", ""), "headline": info.get("headline", ""),
             "elapsed": info.get("elapsed"), "since": info.get("since"), "workers": info.get("workers", []),
-            "spinner": spinner(target, session) if target else {}}
+            "spinner": spinner(target, session) if target and not pi else {}, "engine": "local" if pi else "claude"}
 
 
 def pilot_of(fleet):

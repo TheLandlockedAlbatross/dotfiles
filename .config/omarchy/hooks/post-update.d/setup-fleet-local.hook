@@ -1,0 +1,32 @@
+#!/bin/bash
+# Keep fleet's local-model engine set up after every Omarchy update (safe to run by hand any time).
+# Same hook on every machine; what it sets up depends on what the machine has:
+#   Claudius (128 GB, Strix Halo): the Omarchy recipe that is set up (Qwen3.8 Flash Next).
+#   Hamlet (64 GB, RTX 4090): an Omarchy text model once one is set up there, until then a
+#     llama-swap model (first match of FLEET_LOCAL_MODELS, default qwen3.8-27b-96k, qwen3.8-27b, ...).
+#
+# `fleet-pi setup` does the work and prints each step:
+#   1. checks pi, bwrap, herdr and fleet are installed
+#   2. installs or updates herdr's pi integration (without it every pi turn reads as idle)
+#   3. writes ~/.config/fleet/engines.toml for the model found here: engine "local", a context cap of
+#      60% of the model's window (at most 60K), guard limits at 5% and 2.5% of RAM. A file whose
+#      "auto-generated" first line was deleted is left alone.
+#   4. writes and enables fleet-guard.service, bound to whatever serves the model
+#   5. runs the offline self-test
+# It never downloads, starts or stops a model, and needs no sudo.
+
+FLEET_PI="$HOME/.local/bin/fleet-pi"
+if [[ ! -x $FLEET_PI ]]; then
+  echo "setup-fleet-local: $FLEET_PI is not installed here, skipping"
+  exit 0
+fi
+
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/fleet/setup.log"
+mkdir -p "$(dirname "$LOG")"
+if "$FLEET_PI" setup >"$LOG" 2>&1; then
+  tail -1 "$LOG"
+else
+  cat "$LOG"
+  omarchy-notification-send -u critical "fleet local engine needs attention" "$(tail -1 "$LOG")" 2>/dev/null || true
+fi
+exit 0

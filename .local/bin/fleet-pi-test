@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Offline tests for fleet-pi: no model, no herdr. Run: fleet-pi-test"""
+import importlib.machinery, importlib.util, json, os, sys, tempfile, unittest
+path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fleet-pi")
+loader = importlib.machinery.SourceFileLoader("fleet_pi", path)
+fp = importlib.util.module_from_spec(importlib.util.spec_from_loader("fleet_pi", loader)); loader.exec_module(fp)
+
+def rec(role, stop=None, text="", tools=(), total=None):
+    content = [{"type": "toolCall", "name": t, "arguments": {}} for t in tools] + ([{"type": "text", "text": text}] if text else [])
+    m = {"role": role, "content": content}
+    if stop: m["stopReason"] = stop
+    if total: m["usage"] = {"totalTokens": total, "output": 5}
+    return {"type": "message", "message": m}
+
+class T(unittest.TestCase):
+    def write(self, rows):
+        f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        f.write("\n".join(json.dumps(r) for r in rows) + "\nnot json\n"); f.close()
+        self.addCleanup(os.unlink, f.name); return f.name
+    def test_turn_end(self):
+        rows = [rec("user", text="hi"), rec("assistant", "toolUse", tools=["read"]), rec("toolResult"), rec("assistant", "stop", "done", total=900)]
+        self.assertIsNone(fp.ended(rows[:2])); self.assertIsNone(fp.ended(rows[:3]))
+        self.assertEqual(fp.text_of(fp.ended(rows)), "done")
+        self.assertIsNotNone(fp.ended([rec("assistant", "aborted")]))
+        self.assertIsNone(fp.ended([rec("assistant", "stop", "x"), rec("user", text="next")]))
+    def test_tools_and_ctx(self):
+        p = self.write([rec("assistant", "toolUse", tools=["read", "bash"], total=300), rec("assistant", "stop", "ok", total=1234)])
+        self.assertEqual(fp.tools_of(fp.records(p)), ["read", "bash"]); self.assertEqual(fp.ctx_tokens(p), 1234)
+        self.assertEqual(len(fp.records(p, 1)), 1); self.assertEqual(fp.count(p), 3)
+    def test_report_codes(self):
+        self.assertEqual(fp.report(None, [], 5), 124)
+        self.assertEqual(fp.report(rec("assistant", "stop", "ok")["message"], [], 1), 0)
+        self.assertEqual(fp.report(rec("assistant", "aborted")["message"], [], 1), 1)
+    def test_sandbox(self):
+        a = fp.sandbox("/work/dir", rw=("/job",))
+        self.assertEqual(a[:4], ["bwrap", "--die-with-parent", "--ro-bind", "/"])
+        self.assertIn(["--bind", "/work/dir", "/work/dir"], [a[i:i+3] for i in range(len(a))])
+        self.assertIn(["--bind", "/job", "/job"], [a[i:i+3] for i in range(len(a))])
+        self.assertIn(f"/run/user/{os.getuid()}", a); self.assertEqual(a[-2:], ["--chdir", "/work/dir"])
+        self.assertLess(a.index("/tmp"), a.index("/work/dir"))  # cwd is bound after the tmpfs that may cover it
+    def test_profiles(self):
+        self.assertNotIn("bash", fp.PROFILES["read"]); self.assertNotIn("write", fp.PROFILES["read"])
+        self.assertNotIn("bash", fp.PROFILES["edit"]); self.assertIn("bash", fp.PROFILES["full"])
+    def conf_file(self, text):
+        f = tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False); f.write(text); f.close()
+        self.addCleanup(os.unlink, f.name); old = fp.CONF; fp.CONF = f.name
+        self.addCleanup(setattr, fp, "CONF", old)
+    def test_conf(self):
+        self.conf_file('default = "b"\n[alias]\nqwen = "a"\n[engine.a]\nrecipe = "r1"\nctx_cap = 111\n'
+                       '[engine.b]\nbackend = "endpoint"\nbase_url = "http://x/v1"\nmodel = "m"\nllama_swap = true\n[guard]\nsoft_mb = 3000\n')
+        c = fp.conf()
+        self.assertEqual(fp.engine()["name"], "b"); self.assertEqual(fp.engine("qwen")["recipe"], "r1")
+        self.assertEqual(fp.engine("a")["ctx_cap"], 111); self.assertEqual(fp.engine("b")["ctx_cap"], 60000)
+        self.assertEqual(c["guard"]["soft_mb"], 3000); self.assertEqual(c["guard"]["hard_mb"], 2500)
+        with self.assertRaises(SystemExit): fp.engine("nope")
+    def test_no_conf(self):
+        fp.CONF, old = "/nonexistent/engines.toml", fp.CONF; self.addCleanup(setattr, fp, "CONF", old)
+        self.assertEqual(fp.conf()["engine"], {})
+        with self.assertRaises(SystemExit): fp.engine()
+    def test_endpoint_overlay(self):
+        self.conf_file('[engine.b]\nbackend = "endpoint"\nbase_url = "http://x/v1/"\nmodel = "m"\ncontext_window = 4096\n')
+        d = tempfile.mkdtemp(); old = fp.STATE; fp.STATE = d; self.addCleanup(setattr, fp, "STATE", old)
+        path, provider, model = fp.overlay(fp.engine("b"))
+        body = open(path).read()
+        self.assertEqual((provider, model), ("fleet-local", "m"))
+        self.assertIn('"baseUrl": "http://x/v1"', body); self.assertIn('"contextWindow": 4096', body); self.assertIn("registerProvider", body)
+
+unittest.main(argv=[sys.argv[0]], verbosity=1)
