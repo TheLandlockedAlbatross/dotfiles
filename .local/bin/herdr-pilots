@@ -12,7 +12,10 @@ set -u
 src=$(command -v -p herdr || echo /usr/bin/herdr)
 dir=${XDG_CACHE_HOME:-$HOME/.cache}/herdr-pilots
 dst=$dir/herdr
-if [[ ! -x $dst || $src -nt $dst ]]; then
+# Remake the copy when the installed binary's size or date differs from the one it was made
+# from. Not "newer than the copy": a package's file date is its build date, which can be older.
+stamp=$(stat -c '%s %Y' "$src" 2>/dev/null)
+if [[ ! -x $dst || "$(cat "$dst.from" 2>/dev/null)" != "$stamp" ]]; then
     mkdir -p "$dir"
     python3 - "$src" "$dst" <<'PY' || exec "$src" "$@"
 import os, sys
@@ -28,5 +31,6 @@ with open(tmp, "wb") as f:
 os.chmod(tmp, 0o755)
 os.replace(tmp, dst)
 PY
+    echo "$stamp" > "$dst.from"
 fi
 exec "$dst" "$@"
