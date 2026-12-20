@@ -128,3 +128,8 @@ window_title = "{hostname}: {workspace}"
 [ui.sidebar.agents.rows_by_agent]
 # $ctx is the context-window usage reported by plugins/tla.recent/ctx-statusline.py.
 claude = [["state_icon", "state_text", { token = "$ctx", dim = true }, "workspace", "tab"], ["terminal_title_stripped"]]
+
+[update]
+# pacman installs and updates herdr. Its own check would tell you to run
+# `herdr update`, which can't replace the packaged /usr/bin/herdr.
+version_check = false
