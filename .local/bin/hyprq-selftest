@@ -1,0 +1,367 @@
+#!/bin/bash
+# hyprq-selftest: run every hyprq table entry through `hyprq --print` for both
+# compositor kinds. Sends nothing to Hyprland (HYPRQ_MODE forces the mode, no probe).
+#   legacy (0.56 hyprlang): the printed hyprctl line must be the input, untouched
+#   lua    (0.57):          the printed line must equal the expected translation
+# With luac on PATH, every generated Lua snippet is also syntax-checked.
+# Then the execution path: hyprq runs against a stub hyprctl (put first on PATH) that
+# plays a 0.56 hyprlang compositor or a 0.57 Lua one, in a throwaway XDG_RUNTIME_DIR:
+# the argv hyprctl gets, the bytes hyprq prints, exit codes, reply classes
+# (ok / info: / warning: / error: / other), batches, probing, the mode cache (written
+# only for a live instance, dead entries pruned) and re-detection of a stale cache in
+# both directions. Nothing reaches the real compositor.
+# Exit status: number of failures (0 = all good).
+set -u
+HYPRQ=${HYPRQ:-$(dirname "$(realpath "$0")")/hyprq}
+pass=0 fail=0
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+LUAC=$(command -v luac5.4 || command -v luac || true)
+
+quote_line() { # same quoting as hyprq --print
+  local x line=hyprctl
+  for x in "$@"; do
+    if [[ $x =~ ^[A-Za-z0-9_./:@%+=,-]+$ ]]; then line+=" $x"
+    elif [[ $x == *[[:cntrl:]]* ]]; then line+=" $(printf '%q' "$x")"
+    else line+=" '${x//\'/\'\\\'\'}'"; fi
+  done
+  printf '%s' "$line"
+}
+
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [[ -n ${2:-} ]] && printf '  want: %s\n  got:  %s\n' "$2" "$3"; }
+
+luacheck() { # KIND CODE
+  [[ -n $LUAC ]] || return 0
+  if [[ $1 == dispatch ]]; then printf 'local _ = %s\n' "$2" >"$tmp/s.lua"; else printf '%s\n' "$2" >"$tmp/s.lua"; fi
+  "$LUAC" -p "$tmp/s.lua" 2>"$tmp/err" || { bad "luac: $2" "" "$(cat "$tmp/err")"; return 1; }
+}
+
+# t EXPECTED_LUA_KIND EXPECTED_LUA -- hyprctl-args...
+t() {
+  local kind=$1 want=$2; shift 3
+  local got exp
+  got=$(HYPRQ_MODE=legacy "$HYPRQ" --print "$@" 2>&1)
+  exp=$(quote_line "$@")
+  [[ $got == "$exp" ]] && ok || bad "legacy passthrough: $*" "$exp" "$got"
+  got=$(HYPRQ_MODE=lua "$HYPRQ" --print "$@" 2>&1)
+  exp=$(quote_line "$kind" "$want")
+  [[ $got == "$exp" ]] && ok || bad "lua: $*" "$exp" "$got"
+  luacheck "$kind" "$want" && ok
+}
+
+# tb EXPECTED_BATCH_STRING -- hyprctl-args (a --batch)
+tb() {
+  local want=$1; shift 2
+  local got exp
+  got=$(HYPRQ_MODE=legacy "$HYPRQ" --print "$@" 2>&1)
+  exp=$(quote_line "$@")
+  [[ $got == "$exp" ]] && ok || bad "legacy batch passthrough: $*" "$exp" "$got"
+  got=$(HYPRQ_MODE=lua "$HYPRQ" --print "$@" 2>&1)
+  exp=$(quote_line --batch "$want")
+  [[ $got == "$exp" ]] && ok || bad "lua batch: $*" "$exp" "$got"
+}
+
+# refuse EXIT -- args : lua mode must refuse loudly
+refuse() {
+  local code=$1; shift 2
+  HYPRQ_MODE=lua "$HYPRQ" --print "$@" >/dev/null 2>"$tmp/err"
+  local rc=$?
+  [[ $rc == "$code" && -s $tmp/err ]] && ok || bad "refuse ($code): $* (rc=$rc)"
+}
+
+# ---- dispatchers
+t dispatch 'hl.dsp.dpms({ action = "disable" })' -- dispatch dpms off
+t dispatch 'hl.dsp.dpms({ action = "enable" })' -- dispatch dpms on
+t dispatch 'hl.dsp.dpms({ action = "enable", monitor = "HDMI-A-1" })' -- dispatch dpms on HDMI-A-1
+t dispatch 'hl.dsp.dpms({ action = "toggle" })' -- dispatch dpms toggle
+t dispatch 'hl.dsp.focus({ workspace = "7" })' -- dispatch workspace 7
+t dispatch 'hl.dsp.focus({ workspace = "12", on_current_monitor = true })' -- dispatch focusworkspaceoncurrentmonitor 12
+t dispatch 'hl.dsp.focus({ window = "address:0x55d0c0ffee" })' -- dispatch focuswindow address:0x55d0c0ffee
+t dispatch 'hl.dsp.focus({ monitor = "DP-2" })' -- dispatch focusmonitor DP-2
+t dispatch 'hl.dsp.window.close()' -- dispatch killactive
+t dispatch 'hl.dsp.window.close({ window = "address:0xabc" })' -- dispatch closewindow address:0xabc
+t dispatch 'hl.dsp.exec_cmd("obs --profile Screens --collection Screens")' -- dispatch exec "obs --profile Screens --collection Screens"
+t dispatch 'hl.dsp.exec_cmd("foot --config-file \047x.ini -e omarchy-screensaver")' -- dispatch exec -- foot --config-file /x.ini -e omarchy-screensaver
+t dispatch 'hl.dsp.event("phonezoom")' -- dispatch event phonezoom
+t dispatch 'hl.dsp.submap("dim-until-click")' -- dispatch submap dim-until-click
+t dispatch 'hl.dsp.submap("reset")' -- dispatch submap reset
+t dispatch 'hl.dsp.send_key_state({ mods = "CTRL SHIFT", key = "V", state = "down", window = "activewindow" })' -- dispatch sendkeystate "CTRL SHIFT, V, down, activewindow"
+t dispatch 'hl.dsp.send_key_state({ mods = "", key = "Insert", state = "up", window = "activewindow" })' -- dispatch sendkeystate ", Insert, up, activewindow"
+t dispatch 'hl.dsp.send_shortcut({ mods = "", key = "Shift_L", window = "class:thinkorswim" })' -- dispatch sendshortcut ", Shift_L, class:thinkorswim"
+t dispatch 'hl.dsp.workspace.move({ workspace = "5", monitor = "DP-1" })' -- dispatch moveworkspacetomonitor "5 DP-1"
+t dispatch 'hl.dsp.workspace.move({ workspace = "5", monitor = "DP-1" })' -- dispatch moveworkspacetomonitor 5 DP-1
+t dispatch 'hl.dsp.window.move({ workspace = "34", follow = false, window = "address:0x1" })' -- dispatch movetoworkspacesilent 34,address:0x1
+t dispatch 'hl.dsp.window.move({ workspace = "special:tosgadget", follow = false, window = "address:0x2" })' -- dispatch movetoworkspacesilent special:tosgadget,address:0x2
+t dispatch 'hl.dsp.window.move({ workspace = "3", follow = true })' -- dispatch movetoworkspace 3
+t dispatch 'hl.dsp.cursor.move({ x = 1200, y = -40 })' -- dispatch movecursor 1200 -40
+t dispatch 'hl.dsp.group.toggle()' -- dispatch togglegroup
+# Claudius additions (pilot-hamlet.sh, aetheria dimming.sh)
+t dispatch 'hl.dsp.workspace.toggle_special("hamlet")' -- dispatch togglespecialworkspace hamlet
+t dispatch 'hl.dsp.exec_cmd("exec moonlight stream hamlet Desktop >>\047tmp\047p.log 2>&1", { workspace = "special:hamlet silent" })' -- dispatch exec "[workspace special:hamlet silent] exec moonlight stream hamlet Desktop >>/tmp/p.log 2>&1"
+t dispatch 'hl.dsp.exec_cmd("foot", { workspace = "3" })' -- dispatch exec "[workspace 3] foot"
+t dispatch 'hl.dsp.window.move({ into_group = "l" })' -- dispatch moveintogroup l
+t dispatch 'hl.dsp.window.move({ out_of_group = true })' -- dispatch moveoutofgroup
+t dispatch 'hl.dsp.window.float({ action = "enable", window = "address:0x3" })' -- dispatch setfloating address:0x3
+t dispatch 'hl.dsp.window.center()' -- dispatch centerwindow
+t dispatch '(function() if not hl.get_window("address:0x4") then error("resizeWindow: no window", 0) end return hl.dsp.window.resize({ x = 1200, y = 800, relative = false, window = "address:0x4" }) end)()' -- dispatch resizewindowpixel "exact 1200 800,address:0x4"
+t dispatch '(function() if not hl.get_window("address:0x5") then error("moveWindow: no window", 0) end return hl.dsp.window.move({ x = 300, y = 200, relative = false, window = "address:0x5" }) end)()' -- dispatch movewindowpixel "exact 300 200,address:0x5"
+# no ',SEL': 0.56 used the whole argument as the selector (so: no window, an error)
+t dispatch '(function() if not hl.get_window("10 -10") then error("moveWindow: no window", 0) end return hl.dsp.window.move({ x = 10, y = -10, relative = true, window = "10 -10" }) end)()' -- dispatch movewindowpixel "10 -10"
+
+# ---- keywords
+t eval 'hl.monitor({ output = "DP-1", mode = "2560x1440@165", position = "0x0", scale = "1.25", transform = 0, disabled = false, mirror = "", bitdepth = 8, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = -1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor "DP-1, 2560x1440@165, 0x0, 1.25"
+t eval 'hl.monitor({ output = "HDMI-A-1", mode = "2560x1440@143", position = "2048x1152", scale = "1.25", transform = 1, disabled = false, mirror = "", bitdepth = 8, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = -1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor "HDMI-A-1,2560x1440@143,2048x1152,1.25,transform,1"
+t eval 'hl.monitor({ output = "DP-3", mode = "preferred", position = "auto", scale = "auto", transform = 0, disabled = false, mirror = "", bitdepth = 8, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = -1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor "DP-3, preferred, auto, auto"
+t eval 'hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "1", transform = 0, disabled = false, mirror = "", bitdepth = 8, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = -1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor ", preferred, auto, 1"
+t eval 'hl.monitor({ output = "DP-2", mode = "preferred", position = "auto", scale = "auto", transform = 0, disabled = true, mirror = "", bitdepth = 8, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = -1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor "DP-2, disable"
+t eval 'hl.monitor({ output = "DP-2", mode = "1920x1080@60", position = "0x0", scale = "1", transform = 0, disabled = false, mirror = "DP-1", bitdepth = 10, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = 1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor "DP-2, 1920x1080@60, 0x0, 1, mirror, DP-1, bitdepth, 10, vrr, 1"
+t eval 'hl.workspace_rule({ workspace = "21", monitor = "DP-2", default = true })' -- keyword workspace "21, monitor:DP-2, default:true"
+t eval 'hl.workspace_rule({ workspace = "3", monitor = "DP-1" })' -- keyword workspace "3, monitor:DP-1"
+t eval 'hl.workspace_rule({ workspace = "3" })' -- keyword workspace "3, monitor:"
+t eval 'hl.config({ cursor = { zoom_factor = 1.7500 } })' -- keyword cursor:zoom_factor 1.7500
+t eval 'hl.config({ binds = { scroll_event_delay = 0 } })' -- keyword binds:scroll_event_delay 0
+t eval 'hl.config({ group = { auto_group = false } })' -- keyword group:auto_group 0
+t eval 'hl.config({ group = { auto_group = true } })' -- keyword group:auto_group 1
+t eval 'hl.config({ decoration = { dim_inactive = true } })' -- keyword decoration:dim_inactive 1
+t eval 'hl.config({ decoration = { dim_inactive = false } })' -- keyword decoration:dim_inactive off
+# iio-hyprland (auto-rotation on the GZ302), through scripts/hyprq-shim/hyprctl
+t eval 'hl.monitor({ output = "eDP-1", transform = 1 })' -- keyword monitor "eDP-1,transform,1"
+t eval 'hl.config({ input = { touchdevice = { transform = 3 } } })' -- keyword input:touchdevice:transform 3
+t eval 'hl.config({ input = { tablet = { transform = 0 } } })' -- keyword input:tablet:transform 0
+tb 'eval hl.monitor({ output = "eDP-1", transform = 2 }) ; eval hl.config({ input = { touchdevice = { transform = 2 } } }) ; eval hl.config({ input = { tablet = { transform = 2 } } })' -- --batch "keyword monitor eDP-1,transform,2 ; keyword input:touchdevice:transform 2 ; keyword input:tablet:transform 2"
+t eval 'hl.device({ name = "libvirtualhid-mouse", rotation = 90 })' -- keyword "device[libvirtualhid-mouse]:rotation" 90
+t eval 'hl.device({ name = "libvirtualhid-touchscreen", transform = 1 })' -- keyword "device[libvirtualhid-touchscreen]:transform" 1
+t eval 'do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s) local e = true local o = s["rgchain-open"] if o then local v = o:is_enabled() if v ~= nil then e = v end else local p = rawget(_G, "HyprPort") if type(p) == "table" and type(p.rule_enabled) == "table" and p.rule_enabled["rgchain-open"] ~= nil then e = p.rule_enabled["rgchain-open"] end end s["rgchain-open"] = hl.window_rule({ name = "rgchain-open", enabled = e, match = { class = ".*" } }) end' -- keyword "windowrule[rgchain-open]:match:class" ".*"
+t eval 'do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s) local e = true local o = s["rgchain-open"] if o then local v = o:is_enabled() if v ~= nil then e = v end else local p = rawget(_G, "HyprPort") if type(p) == "table" and type(p.rule_enabled) == "table" and p.rule_enabled["rgchain-open"] ~= nil then e = p.rule_enabled["rgchain-open"] end end s["rgchain-open"] = hl.window_rule({ name = "rgchain-open", enabled = e, match = { initial_title = "^Mozilla Firefox$" } }) end' -- keyword "windowrule[rgchain-open]:match:initial_title" '^Mozilla Firefox$'
+t eval 'do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s) local e = true local o = s["rgchain-open"] if o then local v = o:is_enabled() if v ~= nil then e = v end else local p = rawget(_G, "HyprPort") if type(p) == "table" and type(p.rule_enabled) == "table" and p.rule_enabled["rgchain-open"] ~= nil then e = p.rule_enabled["rgchain-open"] end end s["rgchain-open"] = hl.window_rule({ name = "rgchain-open", enabled = e, workspace = "7 silent" }) end' -- keyword "windowrule[rgchain-open]:workspace" "7 silent"
+t eval 'do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s) local e = true local o = s["rgchain-open"] if o then local v = o:is_enabled() if v ~= nil then e = v end else local p = rawget(_G, "HyprPort") if type(p) == "table" and type(p.rule_enabled) == "table" and p.rule_enabled["rgchain-open"] ~= nil then e = p.rule_enabled["rgchain-open"] end end s["rgchain-open"] = hl.window_rule({ name = "rgchain-open", enabled = e, no_initial_focus = true }) end' -- keyword "windowrule[rgchain-open]:no_initial_focus" on
+t eval 'do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s) local e = true local o = s["rgchain-open"] if o then local v = o:is_enabled() if v ~= nil then e = v end else local p = rawget(_G, "HyprPort") if type(p) == "table" and type(p.rule_enabled) == "table" and p.rule_enabled["rgchain-open"] ~= nil then e = p.rule_enabled["rgchain-open"] end end s["rgchain-open"] = hl.window_rule({ name = "rgchain-open", enabled = e, focus_on_activate = false }) end' -- keyword "windowrule[rgchain-open]:focus_on_activate" off
+t eval 'do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s) s["rgchain-open"] = hl.window_rule({ name = "rgchain-open", enabled = false }) end' -- keyword "windowrule[rgchain-open]:enable" false
+t eval 'hl.bind("mouse_up", hl.dsp.event("phonezoom"), { description = "event phonezoom" })' -- keyword bind ",mouse_up,event,phonezoom"
+t eval 'hl.bind("SUPER + SHIFT + K", hl.dsp.exec_cmd("notify-send a,b"), { description = "exec notify-send a,b", locked = true })' -- keyword bindl "SUPER SHIFT, K, exec, notify-send a,b"
+t eval 'hl.unbind("mouse_down")' -- keyword unbind ",mouse_down"
+
+# ---- batches (the shapes the scripts send)
+tb 'dispatch hl.dsp.focus({ monitor = "DP-1" }) ; dispatch hl.dsp.focus({ workspace = "3" }) ; dispatch hl.dsp.workspace.move({ workspace = "13", monitor = "DP-2" })' \
+  -- --batch "dispatch focusmonitor DP-1;dispatch workspace 3;dispatch moveworkspacetomonitor 13 DP-2;"
+tb 'eval hl.workspace_rule({ workspace = "1", monitor = "DP-1", default = true }) ; eval hl.workspace_rule({ workspace = "2", monitor = "DP-1" })' \
+  -- --batch "keyword workspace 1, monitor:DP-1, default:true;keyword workspace 2, monitor:DP-1;"
+tb 'eval hl.config({ binds = { scroll_event_delay = 0 } }) ; eval hl.bind("mouse_up", hl.dsp.event("phonezoom"), { description = "event phonezoom" }) ; eval hl.bind("mouse_down", hl.dsp.event("phonezoom"), { description = "event phonezoom" })' \
+  -- --batch "keyword binds:scroll_event_delay 0 ; keyword bind ,mouse_up,event,phonezoom ; keyword bind ,mouse_down,event,phonezoom"
+tb 'eval hl.unbind("mouse_up") ; eval hl.unbind("mouse_down")' -- --batch "keyword unbind ,mouse_up ; keyword unbind ,mouse_down"
+tb 'dispatch hl.dsp.window.move({ workspace = "4", follow = false, window = "address:0x9" }) ; dispatch hl.dsp.focus({ monitor = "HDMI-A-1" })' \
+  -- --batch "dispatch movetoworkspacesilent 4,address:0x9 ; dispatch focusmonitor HDMI-A-1"
+tb 'eval hl.define_submap("dim-until-click", function() hl.bind("catchall", hl.dsp.exec_cmd("\\047home\\047u\\047.local\\047bin\\047dim-until-input restore"), { description = "exec \\047home\\047u\\047.local\\047bin\\047dim-until-input restore", non_consuming = true, locked = true }) hl.bind("mouse:272", hl.dsp.exec_cmd("\\047home\\047u\\047.local\\047bin\\047dim-until-input restore"), { description = "exec \\047home\\047u\\047.local\\047bin\\047dim-until-input restore", non_consuming = true, locked = true })  end)' \
+  -- --batch "keyword submap dim-until-click; keyword bindnl , catchall, exec, /home/u/.local/bin/dim-until-input restore; keyword bindnl , mouse:272, exec, /home/u/.local/bin/dim-until-input restore; keyword submap reset"
+# ';' and '\' inside a Lua string are escaped for the 0.57 batch splitter
+tb 'dispatch hl.dsp.focus({ window = "title:a[\;]b\\\\c" }) ; dispatch hl.dsp.focus({ monitor = "DP-1" })' -- --batch 'dispatch focuswindow title:a[;]b\c ;dispatch focusmonitor DP-1'
+
+# ---- quoting: hostile window selectors and commands stay inside one Lua string
+t dispatch 'hl.dsp.focus({ window = "title:x\") os.execute(\"id\") --" })' -- dispatch focuswindow 'title:x") os.execute("id") --'
+t dispatch 'hl.dsp.focus({ window = "title:a\010b\\c]]" })' -- dispatch focuswindow $'title:a\nb\\c]]'
+t dispatch 'hl.dsp.exec_cmd("sh -c '\''echo \"$HOME\"; ls'\''")' -- dispatch exec "sh -c 'echo \"\$HOME\"; ls'"
+
+# ---- refusals (loud, exit 2): not in the table, or bad arguments
+refuse 2 -- dispatch togglefloating
+refuse 2 -- dispatch exec "[float] foot"
+refuse 2 -- dispatch exec "[workspace 3; float] foot"
+refuse 2 -- dispatch togglespecialworkspace
+refuse 2 -- keyword group:auto_group maybe
+refuse 2 -- keyword monitor "eDP-1,transform,9"
+refuse 2 -- keyword input:tablet:transform x
+refuse 2 -- --batch "keyword monitor eDP-1,transform,1 ; keyword workspace m[eDP-1], layoutopt:orientation:left"
+refuse 2 -- dispatch movecursor 1 two
+refuse 2 -- keyword general:gaps_in 5
+refuse 2 -- keyword monitor "DP-1, 1920x1080, 0x0, 1, frobnicate, 3"
+refuse 2 -- keyword submap foo
+refuse 2 -- --batch "keyword submap foo; dispatch workspace 1; keyword submap reset"
+refuse 2 -- --batch "keyword submap foo; keyword bind ,a,exec,x"
+refuse 2 -- monitors
+refuse 2 -- --batch "j/monitors"
+
+# ---- audit round: 0.56 semantics kept in the translation
+t dispatch 'hl.dsp.dpms({ action = "disable" })' -- dispatch dpms
+t dispatch 'hl.dsp.dpms({ action = "disable" })' -- dispatch dpms sideways
+t dispatch 'hl.dsp.dpms({ action = "disable", monitor = "desc:Maker Model 123" })' -- dispatch dpms off desc:Maker Model 123
+t dispatch 'hl.dsp.dpms({ action = "enable", monitor = "desc:Maker Model 123" })' -- dispatch dpms "on desc:Maker Model 123"
+t dispatch 'hl.dsp.workspace.move({ workspace = "5", monitor = "desc:Maker Model 123" })' -- dispatch moveworkspacetomonitor 5 "desc:Maker Model 123"
+t dispatch 'hl.dsp.window.move({ workspace = "name:a,b", follow = false, window = "address:0x7" })' -- dispatch movetoworkspacesilent "name:a,b,address:0x7"
+t dispatch 'hl.dsp.exec_cmd("\047usr\047bin\047hyprsunset -t 4000")' -- dispatch exec /usr/bin/hyprsunset -t 4000
+t dispatch 'hl.dsp.focus({ window = "title:\047instances\047hyprpaper" })' -- dispatch focuswindow title:/instances/hyprpaper
+t eval 'hl.monitor({ output = "DP-1", mode = "1920x1080@60", position = "0x0", scale = "1.333333", transform = 0, disabled = false, mirror = "", bitdepth = 8, cm = "srgb", sdr_eotf = "default", sdrbrightness = 1.0, sdrsaturation = 1.0, vrr = -1, reserved = 0, supports_wide_color = 0, supports_hdr = 0, sdr_min_luminance = 0.2, sdr_max_luminance = 80, min_luminance = -1.0, max_luminance = -1, max_avg_luminance = -1 })' -- keyword monitor "DP-1,1920x1080,0x0,1.333333"
+t eval 'hl.unbind("SUPER + SHIFT + K") hl.unbind("SHIFT + SUPER + K")' -- keyword unbind "SUPER SHIFT, K"
+t eval 'hl.unbind("SUPER + K")' -- keyword unbind "SUPER SUPER, K"
+t eval 'hl.unbind("A + B + C + x") hl.unbind("A + C + B + x") hl.unbind("B + A + C + x") hl.unbind("B + C + A + x") hl.unbind("C + A + B + x") hl.unbind("C + B + A + x")' -- keyword unbind "A B C, x"
+tb 'eval hl.define_submap("foo", "bar", function() hl.bind("a", hl.dsp.exec_cmd("x"), { description = "exec x" })  end)' -- --batch "keyword submap foo, bar; keyword bind ,a,exec,x; keyword submap reset"
+tb 'eval hl.define_submap("foo", function() hl.bind("a", hl.dsp.exec_cmd("x"), { description = "exec x" })  end)' -- --batch "keyword submap foo; keyword bind ,a,exec,x; keyword submap reset, ignored"
+refuse 2 -- dispatch moveworkspacetomonitor 5
+refuse 2 -- dispatch resizewindowpixel "exact 1 two,address:0x1"
+
+# ---- --print never probes and never writes the cache
+X=$tmp/x; mkdir -p "$X/bin" "$X/rt/hypr/live"
+cat >"$X/bin/hyprctl" <<'STUB'
+#!/bin/bash
+# stub hyprctl. STUB_KIND=legacy|lua (the compositor), STUB_REPLY / STUB_RC override
+# the reply to a translated (Lua) request; every argv is logged to $STUB_LOG.
+printf '%s\0' "$@" >>"$STUB_LOG"; printf '\n' >>"$STUB_LOG"
+args=("$@"); req="${args[*]}"
+reply() { printf '%s\n' "$1"; [[ $1 == error:* ]] && exit 7; exit "${2:-0}"; }
+if [[ $req == "-j version" ]]; then
+  [[ $STUB_KIND == lua ]] && reply '{"version": "0.57.2", "tag": "v0.57.2"}' || reply '{"version": "0.56.2", "tag": "v0.56.2"}'
+fi
+one() { # one request text -> reply line
+  local r=$1
+  if [[ $STUB_KIND == legacy ]]; then
+    case $r in
+      eval\ *) R="eval is only supported with the lua config manager" ;;
+      dispatch\ hl.* | dispatch\ \(*) R="Invalid dispatcher" ;;
+      *) R=${STUB_LEGACY_REPLY:-ok} ;;
+    esac
+  else
+    case $r in
+      "eval return") R=ok ;;
+      keyword\ *) R="unknown request" ;;
+      dispatch\ hl.* | dispatch\ \(* | eval\ *) R=${STUB_REPLY:-ok} ;;
+      dispatch\ *) R=$'error: [string "return hl.dispatch(x)"]:1: syntax error\n\n → Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.' ;;
+    esac
+  fi
+}
+if [[ ${args[0]} == --batch ]]; then
+  out=""; IFS=$'\x1f' read -r -d '' -a parts < <(printf '%s' "${args[1]}" | sed 's/ ; /\x1f/g'; printf '\0')
+  for p in "${parts[@]}"; do one "$p"; out+="${out:+$'\n\n\n'}$R"; done
+  printf '%s\n' "$out"; exit 0
+fi
+one "$req"
+[[ -n ${STUB_RC:-} ]] && { printf '%s\n' "$R"; exit "$STUB_RC"; }
+reply "$R"
+STUB
+chmod +x "$X/bin/hyprctl"
+
+# hq ENV... -- ARGS : run hyprq against the stub; sets GOT (stdout), RC, LOG (argv lines, NUL->space)
+hq() {
+  local -a envs=(); while [[ $1 != -- ]]; do envs+=("$1"); shift; done; shift
+  : >"$X/log"
+  GOT=$(env -u HYPRQ_MODE -u HYPRQ_VERSION PATH="$X/bin:$PATH" XDG_RUNTIME_DIR="$X/rt" STUB_LOG="$X/log" "${envs[@]}" "$HYPRQ" "$@" 2>"$X/err"; rc=$?; printf x; exit $rc)
+  RC=$?; GOT=${GOT%x}
+  LOG=$(tr '\0' ' ' <"$X/log")
+}
+expect() { # NAME COND...
+  local name=$1; shift
+  if "$@"; then ok; else bad "$name"; printf '  rc=%s out=%q\n  log=%q\n  err=%s\n' "$RC" "$GOT" "$LOG" "$(cat "$X/err")"; fi
+}
+eq() { [[ $1 == "$2" ]]; }
+nofile() { [[ ! -e $1 ]]; }
+
+rm -rf "$X/rt/hyprq"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua -- --print dispatch workspace 3
+expect "print without mode: no hyprctl call" eq "$LOG" ""
+expect "print without mode: no cache written" nofile "$X/rt/hyprq"
+expect "print without mode: lua shown, said on stderr" eq "$GOT" $'hyprctl dispatch \'hl.dsp.focus({ workspace = "3" })\'\n'
+mkdir -p "$X/rt/hyprq"; echo "legacy 0.56.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua -- --print dispatch workspace 3
+expect "print uses a cached mode" eq "$GOT" $'hyprctl dispatch workspace 3\n'
+expect "print with cache: no hyprctl call" eq "$LOG" ""
+
+# ---- probing and the cache
+rm -rf "$X/rt/hyprq"
+hq HYPRLAND_INSTANCE_SIGNATURE=fake-sig STUB_KIND=legacy -- dispatch workspace 3
+expect "fake signature: works" eq "$RC" 0
+expect "fake signature: no cache file" nofile "$X/rt/hyprq/fake-sig"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- dispatch workspace 3
+expect "probe legacy: argv untouched" eq "$LOG" $'eval return \n-j version \ndispatch workspace 3 '
+expect "probe legacy: cached" eq "$(cat "$X/rt/hyprq/live" 2>/dev/null)" "legacy 0.56.2"
+echo "lua 0.57.2" >"$X/rt/hyprq/gone-instance"
+rm -f "$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- dispatch workspace 3
+expect "dead instance entry pruned" nofile "$X/rt/hyprq/gone-instance"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- dispatch workspace 3
+expect "cache hit: no probe" eq "$LOG" $'dispatch workspace 3 '
+
+# ---- legacy mode: hyprctl's bytes and status, untouched
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy STUB_LEGACY_REPLY=$'Window is fullscreen\n' -- keyword monitor "DP-1, disable"
+expect "legacy: reply bytes exact" eq "$GOT" $'Window is fullscreen\n\n'
+expect "legacy: status 0 as hyprctl" eq "$RC" 0
+expect "legacy: argv exact" eq "$LOG" $'keyword monitor DP-1, disable '
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy STUB_LEGACY_REPLY="error: boom" -- dispatch exec "a b"
+expect "legacy: hyprctl status 7 passed through" eq "$RC" 7
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- --batch "dispatch workspace 1 ; keyword workspace 2, monitor:DP-1"
+expect "legacy batch: one hyprctl call, as given" eq "$LOG" $'--batch dispatch workspace 1 ; keyword workspace 2, monitor:DP-1 '
+
+# ---- lua mode: replies and exit codes
+L=(HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua HYPRQ_MODE=lua)
+hq "${L[@]}" -- dispatch workspace 3
+expect "lua ok: exit 0" eq "$RC" 0
+expect "lua ok: printed" eq "$GOT" $'ok\n'
+expect "lua: translated argv" eq "$LOG" $'dispatch hl.dsp.focus({ workspace = "3" }) '
+hq "${L[@]}" STUB_REPLY="warning: can't close window, it's not closeable yet (noclosefor)" -- dispatch killactive
+expect "lua warning: exit 0 (as 0.56)" eq "$RC" 0
+expect "lua warning: printed" eq "$GOT" $'warning: can\'t close window, it\'s not closeable yet (noclosefor)\n'
+hq "${L[@]}" STUB_REPLY="info: Groups locked" -- dispatch moveoutofgroup
+expect "lua info: exit 0" eq "$RC" 0
+hq "${L[@]}" STUB_REPLY="error: moveWindow: no window" -- dispatch movewindowpixel "1 1,address:0x1"
+expect "lua error (hyprctl 7): exit 1" eq "$RC" 1
+expect "lua error: printed" eq "$GOT" $'error: moveWindow: no window\n'
+hq "${L[@]}" STUB_REPLY="something odd" -- dispatch workspace 3
+expect "lua other reply: exit 1" eq "$RC" 1
+hq "${L[@]}" STUB_REPLY="ok" STUB_RC=4 -- dispatch workspace 3
+expect "lua transport failure: status kept" eq "$RC" 4
+hq "${L[@]}" -- --batch "dispatch workspace 1 ; keyword cursor:zoom_factor 1"
+expect "lua batch ok: exit 0" eq "$RC" 0
+expect "lua batch: one call" eq "$LOG" $'--batch dispatch hl.dsp.focus({ workspace = "1" }) ; eval hl.config({ cursor = { zoom_factor = 1 } }) '
+expect "lua batch: replies printed" eq "$GOT" $'ok\n\n\nok\n'
+hq "${L[@]}" STUB_REPLY="warning: w" -- --batch "dispatch workspace 1 ; dispatch workspace 2"
+expect "lua batch warnings: exit 0" eq "$RC" 0
+hq "${L[@]}" STUB_REPLY="error: e" -- --batch "dispatch workspace 1 ; dispatch workspace 2"
+expect "lua batch error: exit 1" eq "$RC" 1
+hq "${L[@]}" -- dispatch togglefloating
+expect "lua outside the table: exit 2, nothing sent" eq "$RC:$LOG" "2:"
+
+# ---- stale cache, both directions: one fresh probe, retry, cache fixed, stale reply hidden
+echo "legacy 0.56.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua -- dispatch workspace 3
+expect "stale legacy on lua: retried translated" eq "$LOG" $'dispatch workspace 3 \neval return \n-j version \ndispatch hl.dsp.focus({ workspace = "3" }) '
+expect "stale legacy on lua: exit 0, only the good reply" eq "$RC:$GOT" $'0:ok\n'
+expect "stale legacy on lua: cache now lua" eq "$(cat "$X/rt/hyprq/live")" "lua 0.57.2"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- keyword workspace "3, monitor:DP-1"
+expect "stale lua on legacy: retried as given" eq "$LOG" $'eval hl.workspace_rule({ workspace = "3", monitor = "DP-1" }) \neval return \n-j version \nkeyword workspace 3, monitor:DP-1 '
+expect "stale lua on legacy: exit 0, only the good reply" eq "$RC:$GOT" $'0:ok\n'
+expect "stale lua on legacy: cache now legacy" eq "$(cat "$X/rt/hyprq/live")" "legacy 0.56.2"
+echo "lua 0.57.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- dispatch workspace 3
+expect "stale lua on legacy (dispatch): retried" eq "$RC:$GOT" $'0:ok\n'
+echo "lua 0.57.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy -- --batch "dispatch workspace 1 ; dispatch workspace 2"
+expect "stale lua on legacy (batch): retried as given" eq "$(tail -n1 <<<"$LOG")" "--batch dispatch workspace 1 ; dispatch workspace 2 "
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua HYPRQ_MODE=legacy -- dispatch workspace 3
+expect "HYPRQ_MODE forced: no re-detect" eq "$LOG" $'dispatch workspace 3 '
+
+# ---- second audit round
+# M1: the no-window guard is for a dispatch run now, never for a bind (evaluated at registration)
+t eval 'hl.bind("SUPER + K", hl.dsp.window.move({ x = 10, y = 0, relative = true, window = "class:foo" }), { description = "movewindowpixel 10 0,class:foo" })' -- keyword bind "SUPER, K, movewindowpixel, 10 0,class:foo"
+t eval 'hl.bind("SUPER + K", hl.dsp.window.resize({ x = 1, y = 2, relative = false, window = "class:x" }), { description = "resizewindowpixel exact 1 2,class:x" })' -- keyword bind "SUPER, K, resizewindowpixel, exact 1 2,class:x"
+tb 'dispatch (function() if not hl.get_window("class:foo") then error("moveWindow: no window", 0) end return hl.dsp.window.move({ x = 10, y = 0, relative = true, window = "class:foo" }) end)() ; eval hl.bind("SUPER + K", hl.dsp.window.resize({ x = 1, y = 2, relative = true, window = "class:x" }), { description = "resizewindowpixel 1 2,class:x" })' -- --batch "dispatch movewindowpixel 10 0,class:foo ; keyword bind SUPER, K, resizewindowpixel, 1 2,class:x"
+tb 'eval hl.define_submap("m", function() hl.bind("a", hl.dsp.window.move({ x = 1, y = 0, relative = true, window = "class:y" }), { description = "movewindowpixel 1 0,class:y" })  end)' -- --batch "keyword submap m; keyword bind ,a,movewindowpixel,1 0,class:y; keyword submap reset"
+# L1: a parallel cold start leaves stderr empty and one valid cache entry
+rm -rf "$X/rt/hyprq"; : >"$X/perr"
+for i in $(seq 60); do
+  env -u HYPRQ_MODE -u HYPRQ_VERSION PATH="$X/bin:$PATH" XDG_RUNTIME_DIR="$X/rt" STUB_LOG=/dev/null HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy \
+    "$HYPRQ" dispatch workspace 3 >/dev/null 2>>"$X/perr" &
+done
+wait
+RC=0 GOT="" LOG=""; cp "$X/perr" "$X/err"
+expect "parallel cold start: empty stderr" eq "$(cat "$X/perr")" ""
+expect "parallel cold start: cache entry" eq "$(cat "$X/rt/hyprq/live" 2>/dev/null)" "legacy 0.56.2"
+expect "parallel cold start: no temp files left" eq "$(ls -A "$X/rt/hyprq")" "live"
+# L3: "unknown request" to a dispatch on a legacy compositor is not a mode change
+echo "legacy 0.56.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=legacy STUB_LEGACY_REPLY="unknown request" -- dispatch workspace 3
+expect "legacy unknown request to dispatch: no re-probe" eq "$LOG" $'dispatch workspace 3 '
+echo "legacy 0.56.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua -- keyword workspace "3, monitor:DP-1"
+expect "stale legacy on lua (keyword, unknown request): retried translated" eq "$RC:$(tail -n1 <<<"$LOG")" '0:eval hl.workspace_rule({ workspace = "3", monitor = "DP-1" }) '
+echo "legacy 0.56.2" >"$X/rt/hyprq/live"
+hq HYPRLAND_INSTANCE_SIGNATURE=live STUB_KIND=lua -- --batch "dispatch workspace 1 ; keyword cursor:zoom_factor 1"
+expect "stale legacy on lua (batch with keyword): retried translated" eq "$RC" 0
+
+printf '%d passed, %d failed\n' "$pass" "$fail"
+exit "$fail"
