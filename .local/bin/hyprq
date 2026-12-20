@@ -1,0 +1,739 @@
+#!/bin/bash
+# hyprq: `hyprctl dispatch`, `hyprctl keyword` and `hyprctl --batch` that work on
+# Hyprland 0.56 (hyprlang config) and on 0.57+ (Lua config only), unchanged at the
+# call site.
+#
+#   hyprq [--print] dispatch DISPATCHER [ARGS...]     same arguments as hyprctl
+#   hyprq [--print] keyword KEYWORD VALUE...          same arguments as hyprctl
+#   hyprq [--print] --batch "dispatch ...; keyword ..."
+#   hyprq --mode                                      print "MODE VERSION" (legacy|lua)
+#   hyprq --table                                     list what can be translated
+#
+# Legacy compositor (0.56 with hyprland.conf): the arguments go to hyprctl exactly as
+# given, so the request the compositor sees is byte for byte what `hyprctl ARGS`
+# sends; output and exit status are hyprctl's own.
+# Lua compositor (0.57, or any version running a Lua config): each command is
+# rewritten from an explicit table: dispatchers become `hyprctl dispatch
+# 'hl.dsp...'`, keywords become `hyprctl eval 'hl...'`. Every string that comes from
+# the caller (window titles, classes, commands, names) is emitted as an escaped
+# Lua string literal, never spliced as code; '/' inside it is written \047 because
+# hyprctl routes a request by substrings such as "/hyprsunset" or "/instances". A
+# dispatcher or keyword missing from the table is an error (exit 2), never a silent
+# no-op.
+#
+# The mode is probed once per compositor instance (`hyprctl eval return` answers
+# "ok" only under the Lua config manager, plus `hyprctl -j version`) and cached in
+# $XDG_RUNTIME_DIR/hyprq/$HYPRLAND_INSTANCE_SIGNATURE, so later calls cost one file
+# read. The cache is written only for an instance whose $XDG_RUNTIME_DIR/hypr/SIG
+# directory exists, and entries of instances that are gone are pruned then. When
+# the compositor answers like the other kind (a cached mode gone stale), hyprq
+# probes again once and retries; this works in both directions.
+# HYPRQ_MODE=legacy|lua (and HYPRQ_VERSION) override the probe.
+#
+# --print shows the hyprctl command line(s) that would run and sends nothing. It
+# never probes and never writes the cache: the mode is HYPRQ_MODE if set, else the
+# cached mode of the current instance if there is one, else lua (0.57.2), which is
+# said on stderr. Set HYPRQ_MODE for a definite answer.
+#
+# Exit: legacy mode: hyprctl's own status. Lua mode: 0 when every reply is "ok" or
+# only "info:"/"warning:" lines (0.56 answered those with exit 0 too); 1 when the
+# compositor reports an error (hyprctl's 7 included) or answers anything else;
+# hyprctl's status for transport failures (4, 5, 6). Both modes: 2 usage or a
+# command outside the table; 3 the compositor mode could not be determined.
+#
+# Known limit (Lua mode): `keyword windowrule[NAME]:FIELD` keeps the rule's enable
+# state as 0.56 did. hyprq takes it from the rule object it last set (kept in the
+# eval Lua state until the next config reload), else from HyprPort.rule_enabled,
+# which the generated Lua port fills as the config registers named rules. Under a
+# Lua config that is not the port there is no API to read a named rule's state, so
+# a rule the config defined disabled is treated as enabled the first time hyprq
+# changes one of its fields.
+
+set -o pipefail
+PRINT=0
+
+die() { printf 'hyprq: %s\n' "$1" >&2; exit "${2:-2}"; }
+
+# ---------------------------------------------------------------- Lua literals
+# Quote $1 as a Lua string literal. Backslash and double quote are escaped, '/' is
+# \047 (see the header) and every control byte (newline included) becomes a \ddd
+# escape, so the result is a single line and nothing inside it can end the literal.
+lq() {
+  local s=$1 out="" c i
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//\//\\047}
+  if [[ $s == *[[:cntrl:]]* ]]; then
+    local LC_ALL=C
+    for ((i = 0; i < ${#s}; i++)); do
+      c=${s:i:1}
+      if [[ $c == [[:cntrl:]] ]]; then
+        printf -v c '\\%03d' "'$c"
+      fi
+      out+=$c
+    done
+    s=$out
+  fi
+  REPLY="\"$s\""
+}
+
+isnum() { [[ $1 =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; }
+isint() { [[ $1 =~ ^-?[0-9]+$ ]]; }
+trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; REPLY=$s; }
+luabool() {
+  case ${1,,} in
+    1|on|true|yes) REPLY=true ;;
+    0|off|false|no) REPLY=false ;;
+    *) die "not a boolean: '$1'" ;;
+  esac
+}
+
+# --------------------------------------------------------------- dispatchers
+# tr_dispatch DISPATCHER ARG -> LUA (an hl.dsp... expression)
+tr_dispatch() {
+  local d=$1 a w m k s rest x y rel sel
+  GUARD_SEL="" GUARD_MSG=""
+  trim "$2"; a=$REPLY
+  case $d in
+    dpms)
+      # 0.56: an argument starting with "on" or "toggle" is that, anything else
+      # (the empty argument included) is off; the monitor is all after the first space.
+      case $a in
+        on*) x=enable ;; toggle*) x=toggle ;; *) x=disable ;;
+      esac
+      LUA="hl.dsp.dpms({ action = \"$x\""
+      if [[ $a == *' '* ]]; then lq "${a#* }"; LUA+=", monitor = $REPLY"; fi
+      LUA+=" })" ;;
+    workspace | focusworkspaceoncurrentmonitor)
+      [[ -n $a ]] || die "$d: needs a workspace"
+      lq "$a"; LUA="hl.dsp.focus({ workspace = $REPLY"
+      [[ $d == focusworkspaceoncurrentmonitor ]] && LUA+=", on_current_monitor = true"
+      LUA+=" })" ;;
+    focuswindow)
+      [[ -n $a ]] || die "focuswindow: needs a window"
+      lq "$a"; LUA="hl.dsp.focus({ window = $REPLY })" ;;
+    focusmonitor)
+      [[ -n $a ]] || die "focusmonitor: needs a monitor"
+      lq "$a"; LUA="hl.dsp.focus({ monitor = $REPLY })" ;;
+    killactive)
+      [[ -z $a ]] || die "killactive takes no argument"
+      LUA="hl.dsp.window.close()" ;;
+    closewindow)
+      [[ -n $a ]] || die "closewindow: needs a window"
+      lq "$a"; LUA="hl.dsp.window.close({ window = $REPLY })" ;;
+    exec)
+      [[ -n $a ]] || die "exec: needs a command"
+      if [[ $a == \[* ]]; then
+        # Only a single "[workspace WS]" rule (WS may end in " silent"), as 0.57's own
+        # exec_cmd(cmd, { workspace = "special:x silent" }) takes it; anything else is refused.
+        [[ $a =~ ^\[workspace\ +([^];]+)\]\ *(.+)$ ]] || die "exec: [rules] prefix other than a single [workspace WS] is not in the table"
+        trim "${BASH_REMATCH[1]}"; w=$REPLY; trim "${BASH_REMATCH[2]}"; x=$REPLY
+        [[ -n $w && -n $x ]] || die "exec: needs '[workspace WS] COMMAND'"
+        lq "$x"; LUA="hl.dsp.exec_cmd($REPLY"; lq "$w"; LUA+=", { workspace = $REPLY })"
+      else
+        lq "$a"; LUA="hl.dsp.exec_cmd($REPLY)"
+      fi ;;
+    event)
+      [[ -n $a ]] || die "event: needs a name"
+      lq "$a"; LUA="hl.dsp.event($REPLY)" ;;
+    submap)
+      [[ -n $a ]] || die "submap: needs a name"
+      lq "$a"; LUA="hl.dsp.submap($REPLY)" ;;
+    sendkeystate | sendshortcut)
+      if [[ $d == sendkeystate ]]; then IFS=, read -r m k s rest <<<"$a"; else IFS=, read -r m k rest <<<"$a"; fi
+      trim "$m"; m=$REPLY; trim "$k"; k=$REPLY; trim "$s"; s=$REPLY; trim "$rest"; rest=$REPLY
+      [[ -n $k ]] || die "$d: needs 'MODS, KEY, ...'"
+      lq "$m"; LUA="mods = $REPLY"; lq "$k"; LUA+=", key = $REPLY"
+      if [[ $d == sendkeystate ]]; then
+        [[ $s == down || $s == up || $s == repeat ]] || die "sendkeystate: state must be down, up or repeat"
+        LUA+=", state = \"$s\""
+      fi
+      if [[ -n $rest ]]; then lq "$rest"; LUA+=", window = $REPLY"; fi
+      if [[ $d == sendkeystate ]]; then LUA="hl.dsp.send_key_state({ $LUA })"; else LUA="hl.dsp.send_shortcut({ $LUA })"; fi ;;
+    moveworkspacetomonitor)
+      # 0.56: workspace up to the first space, the monitor is everything after it
+      # (so `desc:Maker Model Serial` keeps its spaces).
+      [[ $a == *' '* ]] || die "moveworkspacetomonitor: needs 'WORKSPACE MONITOR'"
+      w=${a%% *}; m=${a#* }
+      [[ -n $w && -n $m ]] || die "moveworkspacetomonitor: needs 'WORKSPACE MONITOR'"
+      lq "$w"; LUA="hl.dsp.workspace.move({ workspace = $REPLY"; lq "$m"; LUA+=", monitor = $REPLY })" ;;
+    movetoworkspace | movetoworkspacesilent)
+      [[ -n $a ]] || die "$d: needs a workspace"
+      # 0.56 splits at the LAST comma: WORKSPACE[,SELECTOR]
+      w=$a; rest=""
+      if [[ $a == *,* ]]; then w=${a%,*}; trim "${a##*,}"; rest=$REPLY; fi
+      trim "$w"; w=$REPLY
+      lq "$w"; LUA="hl.dsp.window.move({ workspace = $REPLY"
+      if [[ $d == movetoworkspacesilent ]]; then LUA+=", follow = false"; else LUA+=", follow = true"; fi
+      if [[ -n $rest ]]; then lq "$rest"; LUA+=", window = $REPLY"; fi
+      LUA+=" })" ;;
+    movecursor)
+      read -r x y rest <<<"$a"
+      isint "$x" && isint "$y" && [[ -z $rest ]] || die "movecursor: needs 'X Y' integers"
+      LUA="hl.dsp.cursor.move({ x = $x, y = $y })" ;;
+    togglespecialworkspace)
+      # 0.56 without an argument toggled the workspace named "special"; only the named form is in the table.
+      [[ -n $a ]] || die "togglespecialworkspace: needs a name (the bare form is not in the table)"
+      lq "$a"; LUA="hl.dsp.workspace.toggle_special($REPLY)" ;;
+    togglegroup)
+      [[ -z $a ]] || die "togglegroup takes no argument"
+      LUA="hl.dsp.group.toggle()" ;;
+    moveintogroup)
+      [[ $a =~ ^(l|r|u|d)$ ]] || die "moveintogroup: direction must be l, r, u or d"
+      LUA="hl.dsp.window.move({ into_group = \"$a\" })" ;;
+    moveoutofgroup)
+      if [[ -z $a ]]; then LUA="hl.dsp.window.move({ out_of_group = true })"
+      else lq "$a"; LUA="hl.dsp.window.move({ out_of_group = true, window = $REPLY })"; fi ;;
+    setfloating)
+      if [[ -z $a ]]; then LUA="hl.dsp.window.float({ action = \"enable\" })"
+      else lq "$a"; LUA="hl.dsp.window.float({ action = \"enable\", window = $REPLY })"; fi ;;
+    centerwindow)
+      [[ -z $a ]] || die "centerwindow: arguments are not in the table"
+      LUA="hl.dsp.window.center()" ;;
+    resizewindowpixel | movewindowpixel)
+      # 0.56: the selector is everything after the first comma, or the whole argument
+      # when there is no comma; no matching window is an error there ("moveWindow: no
+      # window"), while 0.57 silently does nothing. tr_line wraps a plain dispatch in a
+      # guard that restores the error; a bind keeps the bare dispatcher, since the window
+      # is looked up when the key is pressed, not when the bind is made.
+      w=${a%%,*}; sel=$a; [[ $a == *,* ]] && { trim "${a#*,}"; sel=$REPLY; }
+      read -r -a m <<<"$w"
+      rel=true
+      if [[ ${m[0]:-} == exact ]]; then rel=false; m=("${m[@]:1}"); fi
+      ((${#m[@]} == 2)) && isint "${m[0]}" && isint "${m[1]}" || die "$d: needs '[exact] X Y,WINDOW'"
+      lq "$sel"; sel=$REPLY
+      LUA="{ x = ${m[0]}, y = ${m[1]}, relative = $rel, window = $sel"
+      if [[ $d == resizewindowpixel ]]; then
+        LUA="hl.dsp.window.resize($LUA })"; GUARD_MSG="resizeWindow: no window"
+      else
+        LUA="hl.dsp.window.move($LUA })"; GUARD_MSG="moveWindow: no window"
+      fi
+      GUARD_SEL=$sel ;;
+    *) die "dispatcher '$d' is not in hyprq's table (see hyprq --table)" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ keywords
+# Legacy bind flags (bindXYZ) -> hl.bind options.
+bind_opts() {
+  local flags=$1 f o=""
+  for ((f = 0; f < ${#flags}; f++)); do
+    case ${flags:f:1} in
+      l) o+=", locked = true" ;;
+      n) o+=", non_consuming = true" ;;
+      r) o+=", release = true" ;;
+      e) o+=", repeating = true" ;;
+      t) o+=", transparent = true" ;;
+      i) o+=", ignore_mods = true" ;;
+      *) die "bind flag '${flags:f:1}' is not in the table" ;;
+    esac
+  done
+  REPLY=$o
+}
+
+# "SUPER SHIFT", "KEY" -> "SUPER + SHIFT + KEY" (the display key hl.bind and hl.unbind use)
+keystring() {
+  local mods=$1 key=$2 out="" m
+  local -a ml
+  trim "$key"; key=$REPLY
+  [[ -n $key ]] || die "bind: empty key"
+  read -r -a ml <<<"${mods//_/ }"
+  for m in "${ml[@]}"; do out+="$m + "; done
+  REPLY="$out$key"
+}
+
+# perms PREFIX ITEM... : PERMS+=(PREFIX + every ordering of the items, each as "A + B + ")
+perms() {
+  local pre=$1 i; shift
+  (($#)) || { PERMS+=("$pre"); return; }
+  for ((i = 1; i <= $#; i++)); do perms "$pre${!i} + " "${@:1:i-1}" "${@:i+1}"; done
+}
+
+# Monitor rule fields hl.monitor accepts besides output/mode/position/scale, with the
+# value a fresh rule has (CMonitorRule defaults, 0.57.2 MonitorRule.hpp).
+MON_FIELDS=(transform disabled mirror bitdepth cm sdr_eotf sdrbrightness sdrsaturation vrr reserved
+  supports_wide_color supports_hdr sdr_min_luminance sdr_max_luminance min_luminance max_luminance max_avg_luminance)
+declare -A MON_DEFAULT=([transform]=0 [disabled]=false [mirror]='""' [bitdepth]=8 [cm]='"srgb"' [sdr_eotf]='"default"'
+  [sdrbrightness]=1.0 [sdrsaturation]=1.0 [vrr]=-1 [reserved]=0 [supports_wide_color]=0 [supports_hdr]=0
+  [sdr_min_luminance]=0.2 [sdr_max_luminance]=80 [min_luminance]=-1.0 [max_luminance]=-1 [max_avg_luminance]=-1)
+
+# Window rules: hl.window_rule re-enables a named rule unless `enabled` is passed, and
+# a legacy `keyword windowrule[NAME]:field` left the enable state alone. The rule
+# objects hyprq touched are kept in the eval Lua state (it lives until the next
+# config reload, which also drops the rules) and their state is read back with
+# is_enabled(). A rule hyprq has not touched yet takes the state the config gave it,
+# when the config is the Lua port (it records every named rule's enable state in
+# HyprPort.rule_enabled as it is registered); with any other Lua config there is no
+# API to read a rule's state by name, so such a rule counts as enabled (the legacy
+# default) and one the config defined disabled is enabled by the first field update.
+WR_PRE='do local s = rawget(_G, "__hyprq_rules") or {} rawset(_G, "__hyprq_rules", s)'
+wr_update() { # NAME_LITERAL FIELDS -> LUA
+  LUA="$WR_PRE local e = true local o = s[$1] if o then local v = o:is_enabled() if v ~= nil then e = v end else local p = rawget(_G, \"HyprPort\") if type(p) == \"table\" and type(p.rule_enabled) == \"table\" and p.rule_enabled[$1] ~= nil then e = p.rule_enabled[$1] end end s[$1] = hl.window_rule({ name = $1, enabled = e, $2 }) end"
+}
+
+# tr_keyword KEYWORD VALUE -> LUA (a statement for hyprctl eval)
+tr_keyword() {
+  local kw=$1 v=$2 name key val f i mods k d arg opts desc
+  local -a fl
+  local -A mf
+  trim "$v"; v=$REPLY
+  case $kw in
+    monitor)
+      IFS=, read -r -a fl <<<"$v"
+      for i in "${!fl[@]}"; do trim "${fl[$i]}"; fl[$i]=$REPLY; done
+      lq "${fl[0]}"; name=$REPLY
+      for key in "${MON_FIELDS[@]}"; do mf[$key]=${MON_DEFAULT[$key]}; done
+      # hl.monitor copies the output's existing rule and changes only the fields it is
+      # given; a legacy `keyword monitor` built a fresh rule. So every field is spelled
+      # out with the value a fresh rule has, and a bare WxH mode gets the fresh rule's
+      # 60 Hz (parseMode keeps the old refresh rate otherwise).
+      if [[ ${#fl[@]} -eq 3 && ${fl[1]} == transform ]]; then
+        # `monitor NAME, transform, N` (iio-hyprland): 0.56 changed only the transform of the output's
+        # rule; hl.monitor copies the existing rule and changes only the fields given, so nothing else.
+        [[ ${fl[2]} =~ ^[0-7]$ ]] || die "monitor: transform must be 0-7"
+        LUA="hl.monitor({ output = $name, transform = ${fl[2]} })"
+        return
+      fi
+      if [[ ${#fl[@]} -eq 2 && ( ${fl[1]} == disable || ${fl[1]} == disabled ) ]]; then
+        mf[disabled]=true
+        LUA="hl.monitor({ output = $name, mode = \"preferred\", position = \"auto\", scale = \"auto\""
+      else
+        ((${#fl[@]} >= 4)) || die "monitor: needs 'NAME, MODE, POSITION, SCALE[, key, value...]' or 'NAME, disable'"
+        val=${fl[1]}; [[ $val =~ ^[0-9]+x[0-9]+$ ]] && val+="@60"
+        lq "$val"; LUA="hl.monitor({ output = $name, mode = $REPLY"
+        lq "${fl[2]}"; LUA+=", position = $REPLY"
+        # scale stays the caller's text (parseScale reads a string, as legacy did)
+        lq "${fl[3]}"; LUA+=", scale = $REPLY"
+        for ((i = 4; i < ${#fl[@]}; i += 2)); do
+          key=${fl[$i]}; val=${fl[$((i + 1))]:-}
+          [[ -n $val ]] || die "monitor: '$key' has no value"
+          case $key in
+            transform) [[ $val =~ ^[0-7]$ ]] || die "monitor: transform must be 0-7"; mf[transform]=$val ;;
+            bitdepth | vrr) isint "$val" || die "monitor: $key must be an integer"; mf[$key]=$val ;;
+            mirror | cm) lq "$val"; mf[$key]=$REPLY ;;
+            *) die "monitor: '$key' is not in the table" ;;
+          esac
+        done
+      fi
+      for key in "${MON_FIELDS[@]}"; do LUA+=", $key = ${mf[$key]}"; done
+      LUA+=" })" ;;
+    workspace)
+      IFS=, read -r -a fl <<<"$v"
+      trim "${fl[0]:-}"; [[ -n $REPLY ]] || die "workspace: needs 'WORKSPACE, key:value...'"
+      lq "$REPLY"; LUA="hl.workspace_rule({ workspace = $REPLY"
+      for ((i = 1; i < ${#fl[@]}; i++)); do
+        trim "${fl[$i]}"; f=$REPLY
+        [[ -z $f ]] && continue
+        key=${f%%:*}; val=${f#*:}
+        [[ $f == *:* ]] || die "workspace: '$f' is not key:value"
+        case $key in
+          monitor) [[ -n $val ]] && { lq "$val"; LUA+=", monitor = $REPLY"; } ;;
+          default | persistent) luabool "$val"; LUA+=", $key = $REPLY" ;;
+          *) die "workspace rule '$key' is not in the table" ;;
+        esac
+      done
+      LUA+=" })" ;;
+    cursor:zoom_factor | binds:scroll_event_delay)
+      isnum "$v" || die "$kw: needs a number"
+      LUA="hl.config({ ${kw%%:*} = { ${kw#*:} = $v } })" ;;
+    input:touchdevice:transform | input:tablet:transform)
+      [[ $v =~ ^-?[0-7]$ ]] || die "$kw: needs a transform (-1 to 7)"
+      key=${kw#input:}; LUA="hl.config({ input = { ${key%%:*} = { transform = $v } } })" ;;
+    group:auto_group | decoration:dim_inactive)
+      # boolean options (0.57 stubs: group.auto_group, decoration.dim_inactive are boolean)
+      luabool "$v"; LUA="hl.config({ ${kw%%:*} = { ${kw#*:} = $REPLY } })" ;;
+    device\[*\]:rotation | device\[*\]:transform)
+      name=${kw#device\[}; name=${name%\]:*}
+      [[ -n $name ]] || die "device: empty name"
+      isint "$v" || die "$kw: needs an integer"
+      lq "$name"; LUA="hl.device({ name = $REPLY, ${kw##*:} = $v })" ;;
+    windowrule\[*\]:*)
+      name=${kw#windowrule\[}; name=${name%%\]:*}; key=${kw#windowrule\[*\]:}
+      [[ -n $name ]] || die "windowrule: needs a name"
+      lq "$name"; name=$REPLY
+      case $key in
+        match:class | match:initial_title)
+          lq "$v"; wr_update "$name" "match = { ${key#match:} = $REPLY }" ;;
+        workspace)
+          lq "$v"; wr_update "$name" "workspace = $REPLY" ;;
+        no_initial_focus | focus_on_activate)
+          luabool "$v"; wr_update "$name" "$key = $REPLY" ;;
+        enable)
+          luabool "$v"; LUA="$WR_PRE s[$name] = hl.window_rule({ name = $name, enabled = $REPLY }) end" ;;
+        *) die "windowrule field '$key' is not in the table" ;;
+      esac ;;
+    bind | bind[lnreti]*)
+      IFS=, read -r mods k d arg <<<"$v"
+      trim "$d"; d=$REPLY; trim "$arg"; arg=$REPLY
+      [[ -n $d ]] || die "bind: needs 'MODS, KEY, DISPATCHER[, ARG]'"
+      keystring "$mods" "$k"; lq "$REPLY"; key=$REPLY
+      bind_opts "${kw#bind}"; opts=$REPLY
+      tr_dispatch "$d" "$arg"
+      # The description keeps the legacy dispatcher and argument visible in
+      # `hyprctl binds`, where a Lua bind otherwise shows only a function.
+      lq "$d${arg:+ $arg}"; desc=$REPLY
+      LUA="hl.bind($key, $LUA, { description = $desc$opts })" ;;
+    unbind)
+      IFS=, read -r mods k rest <<<"$v"
+      [[ -z ${rest:-} ]] || die "unbind: needs 'MODS, KEY'"
+      # hl.unbind compares display-key strings (case and spaces ignored), so the
+      # modifier order must match the bind's; a legacy unbind compared the modmask.
+      # So one hl.unbind per ordering (duplicates dropped).
+      keystring "" "$k"; key=$REPLY
+      read -r -a fl <<<"${mods//_/ }"
+      local -A seen=(); local -a uniq=()
+      for f in "${fl[@]}"; do [[ -n ${seen[${f^^}]:-} ]] || { seen[${f^^}]=1; uniq+=("$f"); }; done
+      PERMS=(); perms "" "${uniq[@]}"; LUA=""
+      for f in "${PERMS[@]}"; do lq "$f$key"; LUA+="${LUA:+ }hl.unbind($REPLY)"; done ;;
+    submap) die "keyword submap only works inside a --batch that ends with 'keyword submap reset'" ;;
+    *) die "keyword '$kw' is not in hyprq's table (see hyprq --table)" ;;
+  esac
+}
+
+# --------------------------------------------------------------- request text
+# What hyprctl itself would send: every "--" dropped, the rest joined by spaces.
+join_like_hyprctl() {
+  local out="" x first=1
+  for x in "$@"; do
+    [[ $x == -- ]] && continue
+    if ((first)); then out=$x; first=0; else out+=" $x"; fi
+  done
+  REPLY=$out
+}
+
+# One legacy command line ("dispatch X ARG" / "keyword K V") -> CMD_KIND, LUA
+tr_line() {
+  local line=$1 rest
+  trim "$line"; line=$REPLY
+  case $line in
+    dispatch\ * | dispatch)
+      rest=${line#dispatch}; trim "$rest"; rest=$REPLY
+      [[ -n $rest ]] || die "dispatch: needs a dispatcher"
+      if [[ $rest == *\ * ]]; then tr_dispatch "${rest%% *}" "${rest#* }"; else tr_dispatch "$rest" ""; fi
+      # only a dispatch run now gets the no-window guard (never a bind expression)
+      [[ -n $GUARD_SEL ]] && LUA="(function() if not hl.get_window($GUARD_SEL) then error(\"$GUARD_MSG\", 0) end return $LUA end)()"
+      CMD_KIND=dispatch ;;
+    keyword\ *)
+      rest=${line#keyword }; trim "$rest"; rest=$REPLY
+      [[ $rest == *\ * ]] || die "keyword: needs 'KEYWORD VALUE'"
+      tr_keyword "${rest%% *}" "${rest#* }"
+      CMD_KIND=eval ;;
+    *) die "only dispatch and keyword commands are translated, not: '$line'" ;;
+  esac
+}
+
+# Split a legacy batch like Hyprland 0.56 does: on ';' outside [brackets].
+split_batch() {
+  local s=$1 i c depth=0 cur=""
+  BATCH=()
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    case $c in
+      \[) ((depth++)); cur+=$c ;;
+      \]) ((depth--)); cur+=$c ;;
+      \;) if ((depth == 0)); then trim "$cur"; [[ -n $REPLY ]] && BATCH+=("$REPLY"); cur=""; else cur+=$c; fi ;;
+      *) cur+=$c ;;
+    esac
+  done
+  trim "$cur"; [[ -n $REPLY ]] && BATCH+=("$REPLY")
+}
+
+# ------------------------------------------------------------- mode detection
+ver_ge() { # ver_ge A B: A >= B (dotted numbers)
+  local -a a b; local i
+  IFS=. read -r -a a <<<"$1"; IFS=. read -r -a b <<<"$2"
+  for ((i = 0; i < 3; i++)); do
+    ((10#${a[i]:-0} > 10#${b[i]:-0})) && return 0
+    ((10#${a[i]:-0} < 10#${b[i]:-0})) && return 1
+  done
+  return 0
+}
+
+RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+cache_file() {
+  local sig=${HYPRLAND_INSTANCE_SIGNATURE:-}
+  [[ -n $sig ]] || die "HYPRLAND_INSTANCE_SIGNATURE not set (is Hyprland running?)" 3
+  [[ $sig =~ ^[A-Za-z0-9_.-]+$ ]] || die "odd HYPRLAND_INSTANCE_SIGNATURE" 3
+  SIG=$sig
+  REPLY="$RT/hyprq/$sig"
+}
+
+read_cache() { # CACHEFILE -> MODE VERSION, false when there is no valid entry
+  [[ -r $1 ]] && read -r MODE VERSION <"$1" && [[ $MODE == legacy || $MODE == lua ]]
+}
+
+write_cache() { # CACHEFILE: only for a live instance; prune entries of dead ones
+  local cf=$1 f
+  [[ -d $RT/hypr/$SIG ]] || return 0
+  mkdir -p -m 700 "${cf%/*}" 2>/dev/null || return 0
+  # the temp name starts with "." so a parallel writer's prune (glob *) never sees it
+  local tmp="${cf%/*}/.${cf##*/}.$$"
+  { printf '%s %s\n' "$MODE" "$VERSION" >"$tmp" && mv -f "$tmp" "$cf"; } 2>/dev/null || rm -f "$tmp" 2>/dev/null
+  for f in "${cf%/*}"/*; do
+    [[ -f $f && ${f##*/} =~ ^[A-Za-z0-9_.-]+$ && ! -d $RT/hypr/${f##*/} ]] && rm -f "$f"
+  done
+  return 0
+}
+
+detect() { # [fresh] -> MODE (legacy|lua) and VERSION
+  local cf r v
+  if [[ -n ${HYPRQ_MODE:-} ]]; then
+    case $HYPRQ_MODE in
+      legacy) MODE=legacy; VERSION=${HYPRQ_VERSION:-0.56.2} ;;
+      lua) MODE=lua; VERSION=${HYPRQ_VERSION:-0.57.2} ;;
+      *) die "HYPRQ_MODE must be legacy or lua" ;;
+    esac
+    return
+  fi
+  if ((PRINT)); then # never probe, never write (see the header)
+    cf=${HYPRLAND_INSTANCE_SIGNATURE:-}
+    [[ $cf =~ ^[A-Za-z0-9_.-]+$ ]] && read_cache "$RT/hyprq/$cf" && return
+    MODE=lua; VERSION=${HYPRQ_VERSION:-0.57.2}
+    printf 'hyprq: --print: no HYPRQ_MODE and no cached mode, showing lua\n' >&2
+    return
+  fi
+  cache_file; cf=$REPLY
+  [[ ${1:-} != fresh ]] && read_cache "$cf" && return
+  r=$(hyprctl eval return 2>/dev/null)
+  v=$(hyprctl -j version 2>/dev/null)
+  [[ $v =~ \"version\":\ *\"([0-9][0-9.]*) ]] && VERSION=${BASH_REMATCH[1]} || VERSION=unknown
+  if [[ $r == ok ]]; then
+    MODE=lua
+  elif [[ $r == *"only supported with the lua config manager"* || $r == *"unknown request"* ]]; then
+    MODE=legacy
+  elif [[ $VERSION != unknown ]] && ver_ge "$VERSION" 0.57; then
+    MODE=lua   # 0.57 has no hyprlang config at all
+  else
+    die "cannot tell whether the compositor runs a Lua or a hyprlang config (eval said: '${r:0:80}')" 3
+  fi
+  write_cache "$cf"
+}
+
+# ------------------------------------------------------------------ execution
+# run ARGV... : print it (--print) or run hyprctl with it. Sets OUT (stdout bytes,
+# kept exact) and returns hyprctl's status; nothing is shown yet, so a reply that
+# reveals a stale mode can be retried without the stale answer reaching the caller.
+OUT=""
+RETRIED=0   # a stale mode is re-probed at most once per call
+run() {
+  if ((PRINT)); then
+    local x line=hyprctl
+    for x in "$@"; do
+      if [[ $x =~ ^[A-Za-z0-9_./:@%+=,-]+$ ]]; then line+=" $x"
+      elif [[ $x == *[[:cntrl:]]* ]]; then line+=" $(printf '%q' "$x")"
+      else line+=" '${x//\'/\'\\\'\'}'"; fi
+    done
+    printf '%s\n' "$line"
+    OUT=ok; return 0
+  fi
+  OUT=$(hyprctl "$@"; rc=$?; printf x; exit $rc)
+  local rc=$?
+  OUT=${OUT%x}
+  return $rc
+}
+
+# Lua batch: hyprctl --batch splits on ';' and takes '\;' and '\\' as escapes (0.57).
+batch_escape() { local s=${1//\\/\\\\}; REPLY=${s//;/\\;}; }
+
+lua_replies_ok() { # every reply (batch replies are split by blank lines) is fine
+  [[ -n $OUT ]] || return 1
+  local r=${OUT//$'\n\n\n'/$'\x1f'} part line
+  local IFS=$'\x1f'
+  for part in $r; do
+    trim "$part"; part=$REPLY
+    [[ $part == ok ]] && continue
+    # info:/warning: lines only: an action that 0.56 also answered with exit 0
+    [[ -n $part ]] || return 1
+    while IFS= read -r line; do
+      [[ $line == info:* || $line == warning:* ]] || return 1
+    done <<<"$part"
+  done
+  return 0
+}
+
+legacy_mismatch() { # REQUEST...: sent legacy text, but the compositor runs a Lua config
+  # 0.57 has no `keyword` command and answers "unknown request" to it; 0.56 knows both
+  # commands hyprq sends, so that reply counts only when the request held a keyword.
+  [[ $OUT == *"keyword can't work with non-legacy parsers"* || $OUT == *"your syntax might need to be updated"* ||
+     $OUT == *"current config provider doesn't support dispatch"* ]] && return 0
+  [[ $OUT == "unknown request"* && " $* " == *[\ \;]keyword\ * ]]
+}
+
+lua_mismatch() { # sent Lua, but the compositor runs a hyprlang config
+  [[ $OUT == *"eval is only supported with the lua config manager"* || $OUT == "Invalid dispatcher"* ||
+     $OUT == *$'\n\n\n'"Invalid dispatcher"* ]]
+}
+
+run_lua_single() { # KIND LUA
+  run "$1" "$2"; LRC=$?
+  ((PRINT)) && return 0
+  if ((LRC == 0 || LRC == 7)); then
+    lua_replies_ok && LRC=0 || LRC=1
+  fi
+  return $LRC
+}
+
+do_lua() { # translate the original request ($@ = hyprctl args) and send it; sets OUT
+  local -a cmds=() kinds=()
+  local i group="" reset="" body="" line nm
+  case $1 in
+    dispatch | keyword)
+      join_like_hyprctl "$@"; tr_line "$REPLY"
+      run_lua_single "$CMD_KIND" "$LUA"; return $? ;;
+    --batch)
+      shift; join_like_hyprctl "$@"; split_batch "$REPLY"
+      ((${#BATCH[@]})) || die "--batch: nothing to do"
+      for line in "${BATCH[@]}"; do
+        if [[ $line =~ ^keyword[[:space:]]+submap[[:space:]]+(.+)$ ]]; then
+          # legacy `submap NAME[, RESET_TO]`; NAME "reset" ends the block
+          trim "${BASH_REMATCH[1]}"; line=$REPLY
+          nm=${line%%,*}; trim "$nm"; nm=$REPLY
+          if [[ $nm == reset ]]; then
+            [[ -n $group ]] || die "--batch: 'keyword submap reset' without an open submap"
+            lq "$group"; nm=$REPLY
+            if [[ -n $reset ]]; then
+              lq "$reset"; cmds+=("hl.define_submap($nm, $REPLY, function() $body end)")
+            else
+              cmds+=("hl.define_submap($nm, function() $body end)")
+            fi
+            kinds+=(eval); group=""; reset=""; body=""
+          else
+            [[ -z $group ]] || die "--batch: nested submap"
+            group=$nm; reset=""
+            [[ $line == *,* ]] && { trim "${line#*,}"; reset=$REPLY; }
+            body=""
+          fi
+          continue
+        fi
+        tr_line "$line"
+        if [[ -n $group ]]; then
+          [[ $CMD_KIND == eval && $LUA == hl.bind\(* ]] || die "--batch: only binds can sit inside a submap block"
+          body+="$LUA "
+        else
+          cmds+=("$LUA"); kinds+=("$CMD_KIND")
+        fi
+      done
+      [[ -z $group ]] || die "--batch: submap '$group' never reset"
+      if ver_ge "$VERSION" 0.57; then
+        local joined=""
+        for i in "${!cmds[@]}"; do
+          batch_escape "${kinds[$i]} ${cmds[$i]}"
+          joined+="${joined:+ ; }$REPLY"
+        done
+        run_lua_single --batch "$joined"; return $?
+      fi
+      # Lua config on an older Hyprland: its batch splitter knows no escapes.
+      local rc=0 all=""
+      for i in "${!cmds[@]}"; do
+        run_lua_single "${kinds[$i]}" "${cmds[$i]}" || rc=$?
+        all+="${all:+$'\n\n\n'}$OUT"
+      done
+      OUT=$all
+      return $rc ;;
+  esac
+}
+
+do_legacy() { # sets OUT
+  local rc
+  run "$@"; rc=$?
+  ((PRINT)) && return 0
+  if legacy_mismatch "$@" && [[ -z ${HYPRQ_MODE:-} ]] && ((!RETRIED)); then
+    RETRIED=1; detect fresh
+    if [[ $MODE == lua ]]; then
+      printf 'hyprq: compositor runs a Lua config, retrying translated\n' >&2
+      do_lua "$@"; return $?
+    fi
+  fi
+  return $rc
+}
+
+do_lua_checked() { # sets OUT
+  local rc
+  do_lua "$@"; rc=$?
+  ((PRINT)) && return 0
+  if lua_mismatch && [[ -z ${HYPRQ_MODE:-} ]] && ((!RETRIED)); then
+    RETRIED=1; detect fresh
+    if [[ $MODE == legacy ]]; then
+      printf 'hyprq: compositor runs a hyprlang config, retrying as given\n' >&2
+      do_legacy "$@"; return $?
+    fi
+  fi
+  return $rc
+}
+
+print_table() {
+  cat <<'EOF'
+dispatch dpms [on|off|toggle [MON]]        hl.dsp.dpms({ action = "enable"|"disable"|"toggle", monitor = MON })
+                                           (0.56 rule: "on..."/"toggle..." else off, so bare dpms is off)
+dispatch workspace WS                      hl.dsp.focus({ workspace = WS })
+dispatch focusworkspaceoncurrentmonitor WS hl.dsp.focus({ workspace = WS, on_current_monitor = true })
+dispatch focuswindow SEL                   hl.dsp.focus({ window = SEL })
+dispatch focusmonitor MON                  hl.dsp.focus({ monitor = MON })
+dispatch killactive                        hl.dsp.window.close()
+dispatch closewindow SEL                   hl.dsp.window.close({ window = SEL })
+dispatch exec CMD                          hl.dsp.exec_cmd(CMD)                  ([rules] prefix refused, except:)
+dispatch exec [workspace WS] CMD           hl.dsp.exec_cmd(CMD, { workspace = WS })  (WS may end in " silent")
+dispatch togglespecialworkspace NAME       hl.dsp.workspace.toggle_special(NAME)
+dispatch event NAME                        hl.dsp.event(NAME)
+dispatch submap NAME|reset                 hl.dsp.submap(NAME)
+dispatch sendkeystate MODS, KEY, STATE[, SEL]  hl.dsp.send_key_state({ mods, key, state, window })
+dispatch sendshortcut MODS, KEY[, SEL]     hl.dsp.send_shortcut({ mods, key, window })
+dispatch moveworkspacetomonitor WS MON     hl.dsp.workspace.move({ workspace = WS, monitor = MON })  (MON may hold spaces)
+dispatch movetoworkspace WS[,SEL]          hl.dsp.window.move({ workspace = WS, follow = true, window = SEL })  (last comma)
+dispatch movetoworkspacesilent WS[,SEL]    hl.dsp.window.move({ workspace = WS, follow = false, window = SEL })
+dispatch movecursor X Y                    hl.dsp.cursor.move({ x = X, y = Y })
+dispatch togglegroup                       hl.dsp.group.toggle()
+dispatch moveintogroup l|r|u|d             hl.dsp.window.move({ into_group = DIR })
+dispatch moveoutofgroup [SEL]              hl.dsp.window.move({ out_of_group = true, window = SEL })
+dispatch setfloating [SEL]                 hl.dsp.window.float({ action = "enable", window = SEL })
+dispatch centerwindow                      hl.dsp.window.center()
+dispatch resizewindowpixel [exact] X Y,SEL hl.dsp.window.resize({ x, y, relative, window })  (no window: error, as 0.56)
+dispatch movewindowpixel [exact] X Y,SEL   hl.dsp.window.move({ x, y, relative, window })    (no window: error, as 0.56)
+keyword monitor NAME, MODE, POS, SCALE[, transform|bitdepth|vrr|mirror|cm, V]...
+                                           hl.monitor({ output, mode, position, scale, <every other field at its fresh default> })
+keyword monitor NAME, disable              hl.monitor({ output = NAME, disabled = true, <fresh defaults> })
+keyword monitor NAME, transform, N         hl.monitor({ output = NAME, transform = N })   (only the transform changes)
+keyword workspace WS[, monitor:M][, default:B][, persistent:B]
+                                           hl.workspace_rule({ workspace = WS, monitor = M, default = B, persistent = B })
+keyword cursor:zoom_factor N               hl.config({ cursor = { zoom_factor = N } })
+keyword binds:scroll_event_delay N         hl.config({ binds = { scroll_event_delay = N } })
+keyword group:auto_group B                 hl.config({ group = { auto_group = B } })        (B: 0/1/on/off/true/false/yes/no)
+keyword decoration:dim_inactive B          hl.config({ decoration = { dim_inactive = B } })
+keyword input:touchdevice:transform N      hl.config({ input = { touchdevice = { transform = N } } })
+keyword input:tablet:transform N           hl.config({ input = { tablet = { transform = N } } })
+keyword device[NAME]:rotation N            hl.device({ name = NAME, rotation = N })
+keyword device[NAME]:transform N           hl.device({ name = NAME, transform = N })
+keyword windowrule[NAME]:match:class|match:initial_title|workspace|no_initial_focus|focus_on_activate|enable V
+                                           hl.window_rule({ name = NAME, enabled = <kept>, ... })  (enable -> enabled)
+keyword bind[l|n|r|e|t|i...] MODS, KEY, DISPATCHER[, ARG]
+                                           hl.bind("MODS + KEY", <dispatcher above>, { description, flags })
+keyword unbind MODS, KEY                   hl.unbind("MODS + KEY") for every modifier order
+--batch "keyword submap NAME[, RESET]; keyword bind...; ...; keyword submap reset"
+                                           eval hl.define_submap(NAME[, RESET], function() hl.bind(...) ... end)
+EOF
+}
+
+# ----------------------------------------------------------------------- main
+while (($#)); do
+  case $1 in
+    --print) PRINT=1; shift ;;
+    --mode) detect; printf '%s %s\n' "$MODE" "$VERSION"; exit 0 ;;
+    --table) print_table; exit 0 ;;
+    -h | --help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) break ;;
+  esac
+done
+case ${1:-} in
+  dispatch | keyword | --batch) ;;
+  "") die "usage: hyprq [--print] dispatch|keyword|--batch ..." ;;
+  *) die "'$1' is not translated by hyprq; call hyprctl directly for it" ;;
+esac
+detect
+if [[ $MODE == legacy ]]; then
+  do_legacy "$@"
+else
+  do_lua_checked "$@"
+fi
+rc=$?
+((PRINT)) || printf '%s' "$OUT"
+exit $rc
