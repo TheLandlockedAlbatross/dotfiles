@@ -16,6 +16,34 @@ BarWidget {
   property string tip: ""
   property string stateClass: ""
   property int pollMs: 1000
+  readonly property color vpnColor: stateClass === "vpn-connected" ? "#88bb88"
+                                  : stateClass === "vpn-tunnel" ? "#e8912d"
+                                  : "#bb5555"
+
+  // The big network icon at the top of the stock drop-down takes the same
+  // colour as the bar icon. The panel builds its content on first open, so
+  // this runs whenever that content appears: the icon is the one Text that
+  // shows the panel's glyph at display size.
+  function findHeroIcon(node, depth) {
+    if (!node || depth > 12) return null
+    if (node.text !== undefined && node.font !== undefined && netPanel.item
+        && node.text === netPanel.item.icon && node.font.pixelSize === Style.font.display) return node
+    var kids = node.children || []
+    for (var i = 0; i < kids.length; i++) {
+      var hit = findHeroIcon(kids[i], depth + 1)
+      if (hit) return hit
+    }
+    return null
+  }
+  function tintHeroIcon(content) {
+    var hero = findHeroIcon(content, 0)
+    if (!hero) return
+    var panel = netPanel.item
+    hero.color = Qt.binding(function() {
+      if (panel.restricted) return root.bar ? root.bar.urgent : root.vpnColor
+      return root.stateClass !== "" ? root.vpnColor : (root.bar ? root.bar.foreground : root.vpnColor)
+    })
+  }
 
   function refresh() {
     if (!statusProc.running) statusProc.running = true
@@ -72,13 +100,13 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.icon
+    // Omarchy's own network glyph (the stock panel hosted below works it out),
+    // in this widget's VPN colours; the script's glyph until that panel loads.
+    text: netPanel.item && netPanel.item.icon ? netPanel.item.icon : root.icon
     tooltipText: root.tip
     active: root.stateClass !== ""
     useActiveColor: true
-    activeColor: root.stateClass === "vpn-connected" ? "#88bb88"
-               : root.stateClass === "vpn-tunnel" ? "#e8912d"
-               : "#bb5555"
+    activeColor: root.vpnColor
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.MiddleButton) {
         if (root.bar) root.bar.run("\"$HOME/.config/waybar/network-vpn-incognito.sh\"")
@@ -90,8 +118,8 @@ BarWidget {
     }
   }
 
-  // The stock omarchy.network widget is not in the bar (this widget replaces
-  // its icon), so `omarchy-shell shell toggle omarchy.network` has no widget
+  // The stock omarchy.network widget is not in the bar (this widget shows its
+  // icon and replaces it; having both puts the network there twice), so `omarchy-shell shell toggle omarchy.network` has no widget
   // to summon. Host the stock panel here instead: its popup anchors to its own
   // (hidden) button, which sits exactly under this widget's button.
   Loader {
@@ -104,6 +132,17 @@ BarWidget {
       for (var i = 0; i < item.children.length; i++) {
         var c = item.children[i]
         if (c.slotSize !== undefined) { c.opacity = 0; c.enabled = false }
+      }
+      // The KeyboardPanel is not a visual child, so it is in data, not children.
+      var data = item.data || []
+      for (var j = 0; j < data.length; j++) {
+        var d = data[j]
+        if (d && "loadedContent" in d) {
+          (function(kp) {
+            kp.loadedContentChanged.connect(function() { root.tintHeroIcon(kp.loadedContent) })
+            root.tintHeroIcon(kp.loadedContent)
+          })(d)
+        }
       }
     }
   }
