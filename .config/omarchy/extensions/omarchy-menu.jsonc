@@ -70,5 +70,11 @@
   "passwords.decrypt": {"icon":"󰈡","label":"View an offline backup","description":"Secrets hidden unless asked for","action":"omarchy-launch-floating-terminal-with-presentation bw-vault-decrypt"},
 
   // System > Lock goes through lock-screen so Bitwarden CLI locks with the screen.
-  "system.lock": {"action":"lock-screen"}
+  "system.lock": {"action":"lock-screen"},
+
+  // Trigger > Pilot Hamlet: same as SUPER CTRL ALT + P (~/.config/hypr/scripts/pilot-hamlet.sh):
+  // starts the Moonlight stream of Hamlet's desktop, or shows/hides it. Shown only where
+  // Moonlight is installed and the machine is not Hamlet itself; the script reports an
+  // unreachable Hamlet with a notification.
+  "trigger.pilot-hamlet": {"icon":"\udb80\udf79","label":"Pilot Hamlet","aliases":["hamlet","moonlight","pilot"],"description":"Stream and control Hamlet's desktop (Moonlight); again to show/hide","when":"command -v moonlight && [ \"$(uname -n | tr A-Z a-z)\" != hamlet ]","action":"~/.config/hypr/scripts/pilot-hamlet.sh"}
 }
