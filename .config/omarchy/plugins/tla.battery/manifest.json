@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "tla.battery",
+  "name": "Battery",
+  "version": "1.0.0",
+  "author": "tla",
+  "description": "omarchy.power with a sideways battery: charge number inside, fill in 5% steps, green when charging, red under 10%",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Battery",
+    "description": "Battery, power profile, and system stats",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.power"
+  }
+}
