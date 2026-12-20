@@ -22,12 +22,12 @@ apply_split() {
   local odd_mon="$1" even_mon="$2" mode="$3"
 
   for ws in 1 3 5 7 9; do
-    hyprctl keyword workspace "$ws, monitor:$odd_mon" >/dev/null 2>&1
-    hyprctl dispatch moveworkspacetomonitor "$ws $odd_mon" >/dev/null 2>&1
+    hyprq keyword workspace "$ws, monitor:$odd_mon" >/dev/null 2>&1
+    hyprq dispatch moveworkspacetomonitor "$ws $odd_mon" >/dev/null 2>&1
   done
   for ws in 2 4 6 8 10; do
-    hyprctl keyword workspace "$ws, monitor:$even_mon" >/dev/null 2>&1
-    hyprctl dispatch moveworkspacetomonitor "$ws $even_mon" >/dev/null 2>&1
+    hyprq keyword workspace "$ws, monitor:$even_mon" >/dev/null 2>&1
+    hyprq dispatch moveworkspacetomonitor "$ws $even_mon" >/dev/null 2>&1
   done
 
   echo "$mode" > "$STATE_FILE"
@@ -36,7 +36,7 @@ apply_split() {
 
 clear_split() {
   for ws in $(seq 1 10); do
-    hyprctl keyword workspace "$ws, monitor:" >/dev/null 2>&1
+    hyprq keyword workspace "$ws, monitor:" >/dev/null 2>&1
   done
 
   rm -f "$STATE_FILE"

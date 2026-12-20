@@ -13,7 +13,7 @@ PICKER="$(dirname "$0")/monitor-picker.py"
 
 if PICKED_CONFIGS=$(python3 "$PICKER" ${target:+"$target"} 2>/dev/null); then
     while IFS= read -r config; do
-        [[ -n "$config" ]] && hyprctl keyword monitor "$config"
+        [[ -n "$config" ]] && hyprq keyword monitor "$config"
     done <<< "$PICKED_CONFIGS"
     swayosd-client --custom-icon video-display --custom-message "Monitor layout applied"
 else

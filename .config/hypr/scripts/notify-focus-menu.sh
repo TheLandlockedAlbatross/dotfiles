@@ -15,17 +15,20 @@ walker_menu() { # <prompt> — options on stdin
 
 # Order windows by workspace: current workspace first, then ascending by id,
 # then by class within a workspace.
-cur_ws=$(hyprctl activeworkspace -j | jq '.id')
+# A workspace is keyed by its id, or by its name where Hyprland 0.57 gives it none (special and
+# named workspaces); on 0.56 every workspace has an id, so the key is the id as before.
+cur_ws=$(hyprctl activeworkspace -j | jq -c '.id // .name')
 clients=$(hyprctl clients -j | jq --argjson cur "$cur_ws" \
-  'sort_by([(if .workspace.id == $cur then 0 else 1 end), .workspace.id, (.class // "")])')
+  'sort_by([(if (.workspace.id // .workspace.name) == $cur then 0 else 1 end), (.workspace.id // .workspace.name), (.class // "")])')
 
 mapfile -t addrs < <(jq -r '.[].address' <<<"$clients")
 mapfile -t lines < <(jq -r --slurpfile state "$NF_STATE_FILE" --argjson cur "$cur_ws" '
   .[] | . as $w
   | (($state[0] // []) | map(select(.address == $w.address)) | first) as $tag
   | ($tag | if . == null then "󰄰" elif (.tier // 1) == 2 then "󰂚" else "󱐋" end) as $marker
-  | (if .workspace.id == $cur then "󰄯" else "󱂬" end) as $ws_icon
-  | "\($marker)  \($ws_icon) \(.workspace.id) · \(.class // "?") — \((.title // "")[0:40])"
+  | (.workspace.id // .workspace.name) as $ws
+  | (if $ws == $cur then "󰄯" else "󱂬" end) as $ws_icon
+  | "\($marker)  \($ws_icon) \($ws) · \(.class // "?") — \((.title // "")[0:40])"
 ' <<<"$clients")
 
 if [[ ${#lines[@]} -eq 0 ]]; then

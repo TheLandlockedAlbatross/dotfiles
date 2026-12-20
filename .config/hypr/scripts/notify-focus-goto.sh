@@ -10,7 +10,9 @@ addr="$1"
 [[ -z "$addr" ]] && exit 1
 
 cur=$(hyprctl monitors -j | jq -r '.[] | select(.focused) | .activeWorkspace.id')
-tgt=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | .workspace.id')
+# Hyprland 0.57 gives special and named workspaces no id (null): fall back to the name, so a window
+# there still counts as present. 0.56 always has an id, so this is the id there as before.
+tgt=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) | (.workspace.id // .workspace.name)')
 
 # Window gone — nothing to focus.
 [[ -z "$tgt" || "$tgt" == "null" ]] && exit 1
@@ -18,4 +20,4 @@ tgt=$(hyprctl clients -j | jq -r --arg a "$addr" '.[] | select(.address == $a) |
 nf_record_prev "$cur" "$tgt"
 rm -f "$(nf_alert_file "$addr")"
 
-hyprctl dispatch focuswindow "address:$addr"
+hyprq dispatch focuswindow "address:$addr"

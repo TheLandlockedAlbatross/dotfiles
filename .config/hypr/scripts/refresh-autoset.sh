@@ -52,7 +52,7 @@ apply() {
   # refreshRate is fractional (180.00000, 59.99900), so round before comparing.
   [[ "$(printf '%.0f' "$cur")" == "$hz" ]] && return 0
 
-  hyprctl keyword monitor "$MONITOR,${res}@${hz},${pos},${scale}"
+  hyprq keyword monitor "$MONITOR,${res}@${hz},${pos},${scale}"
 }
 
 [[ "${1:-daemon}" == "once" ]] && { apply; exit 0; }

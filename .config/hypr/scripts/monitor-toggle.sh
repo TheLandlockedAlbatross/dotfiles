@@ -44,7 +44,7 @@ if [[ -n "$is_active" ]]; then
         swayosd-client --custom-icon dialog-warning --custom-message "Can't disable $MONITOR — it's the only active display"
         exit 1
     fi
-    hyprctl keyword monitor "$MONITOR, disable"
+    hyprq keyword monitor "$MONITOR, disable"
     # Persist to monitors.conf
     python3 -c "
 import os, sys
@@ -60,6 +60,8 @@ if not any(is_line(l) for l in lines):
     out.append(f'monitor = {name}, disable\n')
 open(conf, 'w').writelines(out)
 " "$MONITOR"
+    # Lua twin (lua-port/monitors.lua) for a Hyprland 0.57 Lua session; no-op without lua-port.
+    python3 "$(dirname "$0")/hypr_lua_twin.py" "$MONITORS_CONF" || true
     touch "$OVERRIDE_FLAG"
     swayosd-client --custom-icon video-display --custom-message "$MONITOR disabled"
 else
@@ -69,7 +71,7 @@ else
     PICKER="$(dirname "$0")/monitor-picker.py"
     if PICKED_CONFIGS=$(python3 "$PICKER" "$MONITOR" 2>/dev/null); then
         while IFS= read -r config; do
-            [[ -n "$config" ]] && hyprctl keyword monitor "$config"
+            [[ -n "$config" ]] && hyprq keyword monitor "$config"
         done <<< "$PICKED_CONFIGS"
         touch "$OVERRIDE_FLAG"
         swayosd-client --custom-icon video-display --custom-message "$MONITOR enabled"

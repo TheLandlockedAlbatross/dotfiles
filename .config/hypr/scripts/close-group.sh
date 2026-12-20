@@ -7,9 +7,9 @@ win=$(hyprctl activewindow -j 2>/dev/null)
 
 mapfile -t members < <(jq -r '.grouped[]? // empty' <<<"$win")
 if (( ${#members[@]} <= 1 )); then
-  exec hyprctl dispatch killactive
+  exec hyprq dispatch killactive
 fi
 
 for addr in "${members[@]}"; do
-  hyprctl dispatch closewindow "address:$addr" >/dev/null
+  hyprq dispatch closewindow "address:$addr" >/dev/null
 done

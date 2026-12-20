@@ -246,9 +246,15 @@ cursor_context() {
         ($mon.reserved // [0,0,0,0]) as $r
         | ($cur.x < $mon.x + $r[0] or $cur.y < $mon.y + $r[1]
            or $cur.x >= $mon.x + $mon.lw - $r[2] or $cur.y >= $mon.y + $mon.lh - $r[3]) as $inBar
-        | ([$mon.activeWorkspace.id] + (if ($mon.specialWorkspace.id // 0) != 0 then [$mon.specialWorkspace.id] else [] end)) as $visible
+        # A workspace is keyed by its id, or by its name where Hyprland 0.57 gives it none (special and
+        # named workspaces have id null there); on 0.56 every id is set and this is the id as before.
+        | def wskey: if .id == null then (.name // "") else .id end;
+        ([$mon.activeWorkspace | wskey]
+          + (if (($mon.specialWorkspace.id // 0) != 0)
+                or ($mon.specialWorkspace != null and $mon.specialWorkspace.id == null and (($mon.specialWorkspace.name // "") != ""))
+             then [$mon.specialWorkspace | wskey] else [] end)) as $visible
         | ($clients | map(select(
-            .mapped and (.hidden | not) and (.workspace.id as $w | $visible | index($w) != null)
+            .mapped and (.hidden | not) and ((.workspace | wskey) as $w | $visible | index($w) != null)
             and $cur.x >= .at[0] and $cur.x < .at[0] + .size[0]
             and $cur.y >= .at[1] and $cur.y < .at[1] + .size[1]
           )) | length) as $under
@@ -262,7 +268,7 @@ cursor_context() {
 run_entry() { # <monitor> <entry-json>
   local mon="$1" entry="$2" kind id exec
   kind=$(jq -r '.kind' <<<"$entry")
-  [[ -n $mon ]] && hyprctl dispatch focusmonitor "$mon" >/dev/null 2>&1
+  [[ -n $mon ]] && hyprq dispatch focusmonitor "$mon" >/dev/null 2>&1
   case "$kind" in
     desktop)
       id=$(jq -r '.id' <<<"$entry")
@@ -274,7 +280,7 @@ run_entry() { # <monitor> <entry-json>
       exec=$(jq -r '.exec' <<<"$entry")
       # Through Hyprland's exec so a typed command behaves exactly like a
       # `bindd ... exec, <cmd>` line would.
-      hyprctl dispatch exec "$exec" >/dev/null 2>&1
+      hyprq dispatch exec "$exec" >/dev/null 2>&1
       ;;
     *)
       return 1
@@ -289,7 +295,7 @@ pick() { # <ws> <monitor>
   local ws="$1" mon="$2" rows current_key payload selection_file done_file result action row
 
   # The overlay opens on the focused monitor; make that the clicked one.
-  [[ -n $mon ]] && hyprctl dispatch focusmonitor "$mon" >/dev/null 2>&1
+  [[ -n $mon ]] && hyprq dispatch focusmonitor "$mon" >/dev/null 2>&1
   snapshot_running
   rows=$(rows_for "$ws")
   current_key=$(state_read | jq -r --arg ws "$ws" '
@@ -345,6 +351,8 @@ click() { # launch|set
   [[ $(jq -r '.onDesktop' <<<"$ctx") == "true" ]] || exit 0
   ws=$(jq -r '.workspace' <<<"$ctx")
   mon=$(jq -r '.monitor' <<<"$ctx")
+  # Defaults are per numbered workspace; a named one on Hyprland 0.57 reports no id (null).
+  [[ $ws =~ ^-?[0-9]+$ ]] || exit 0
 
   if [[ $mode == launch ]]; then
     entry=$(state_read | jq -c --arg ws "$ws" '.defaults[$ws] // empty')

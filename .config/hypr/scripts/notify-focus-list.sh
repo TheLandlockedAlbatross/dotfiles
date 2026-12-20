@@ -19,6 +19,6 @@ body=$(jq -r --argjson c "$(hyprctl clients -j)" 'map(. as $t
   | ($c | map(select(.address == $t.address)) | first) as $w
   | (if (.tier // 1) == 2 then "󰂚" else "󱐋" end)
     + "  " + ((($w.title // "") | if . != "" then . else ($t.title // $t.class) end) | .[0:48])
-    + "  ·  " + (($w.workspace.id // "?") | tostring)) | join("\n")' "$NF_STATE_FILE")
+    + "  ·  " + (($w.workspace.id // $w.workspace.name // "?") | tostring)) | join("\n")' "$NF_STATE_FILE")
 
 nf_toast 󱐋 "Auto-focus: $count tagged" "$body"

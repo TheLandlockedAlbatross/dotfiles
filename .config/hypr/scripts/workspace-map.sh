@@ -333,6 +333,9 @@ write_block() {
     printf '%s\n' "$END_MARK"
   } > "$tmp" && cat "$tmp" > "$CONF"
   rm -f "$tmp"
+  # Lua twin (lua-port/monitors.lua) for a Hyprland 0.57 Lua session, which ignores the .conf.
+  # Skipped by the helper when CONF is not under ~/.config/hypr (tests) or there is no lua-port.
+  python3 "$SCRIPT_DIR/hypr_lua_twin.py" "$CONF" || true
 }
 
 apply_rules() {
@@ -341,7 +344,7 @@ apply_rules() {
   for line in "$@"; do
     batch+="keyword workspace ${line#workspace = };"
   done
-  [[ -n $batch ]] && hyprctl --batch "$batch" >/dev/null
+  [[ -n $batch ]] && hyprq --batch "$batch" >/dev/null
   # Re-home existing workspaces that sit on the wrong display. Monitor drops
   # and mode changes scatter them and they never come back on their own.
   local -A where=()
@@ -355,7 +358,7 @@ apply_rules() {
     cur=${where["$ws"]:-}
     [[ -n $cur && $cur != "$mon" ]] && batch+="dispatch moveworkspacetomonitor $ws $mon;"
   done
-  [[ -n $batch ]] && hyprctl --batch "$batch" >/dev/null
+  [[ -n $batch ]] && hyprq --batch "$batch" >/dev/null
   home_displays "$@"
   return 0
 }
@@ -387,7 +390,7 @@ home_displays() {
   [[ -n $batch ]] || return 0
   focused=$(monitors_json | jq -r '.[] | select(.focused) | .name')
   [[ -n $focused ]] && batch+="dispatch focusmonitor $focused;"
-  hyprctl --batch "$batch" >/dev/null
+  hyprq --batch "$batch" >/dev/null
 }
 
 # Load monitors, settle the mode, seed the slot table and resolve targets.
@@ -544,7 +547,7 @@ dispatch_batch() {
   if [[ -n ${WS_MAP_DRY_RUN:-} ]]; then
     printf '%s\n' "${1//;/$'\n'}" | sed '/^$/d'
   else
-    hyprctl --batch "$1" >/dev/null
+    hyprq --batch "$1" >/dev/null
   fi
   return 0
 }

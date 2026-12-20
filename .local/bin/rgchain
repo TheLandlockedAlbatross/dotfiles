@@ -607,7 +607,7 @@ class Hyprland(Desktop):
         return argv
 
     def _kw(self, key, value):
-        subprocess.run(["hyprctl", "keyword", f"{self.RULE}:{key}", value],
+        subprocess.run(["hyprq", "keyword", f"{self.RULE}:{key}", value],
                        capture_output=True)
 
     def open(self, path, workspace=None, follow=True):
@@ -663,7 +663,7 @@ class Hyprland(Desktop):
             ev.close()
         if follow:
             # A non-silent rule won't pull focus across monitors; this does.
-            subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:0x{win}"],
+            subprocess.run(["hyprq", "dispatch", "focuswindow", f"address:0x{win}"],
                            capture_output=True)
         return 0
 

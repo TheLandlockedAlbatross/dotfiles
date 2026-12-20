@@ -1,6 +1,15 @@
 #!/bin/bash
 # Keybinding screensaver launcher: auto-activates on single display, shows picker on multi.
 # Idle-triggered screensaver is handled by the default omarchy-launch-screensaver.
+#
+# Omarchy 4.6.1 drops omarchy-screensaver and its terminal configs for a native screensaver that
+# covers every display by itself; there `omarchy-launch-screensaver force` is the whole job (the
+# screensaver-off toggle is still honoured here, as before). With omarchy-screensaver present
+# (Omarchy 4.5 and older) everything below runs exactly as it always did.
+if ! command -v omarchy-screensaver &>/dev/null && command -v omarchy-launch-screensaver &>/dev/null; then
+  [[ -f ~/.local/state/omarchy/toggles/screensaver-off ]] && exit 1
+  exec omarchy-launch-screensaver force
+fi
 
 # Exit early if we don't have tte
 command -v ttfx &>/dev/null || exit 1
@@ -16,30 +25,30 @@ launch_on_monitor() {
   local terminal
   terminal=$(xdg-terminal-exec --print-id)
 
-  hyprctl dispatch focusmonitor "$m"
+  hyprq dispatch focusmonitor "$m"
 
   case $terminal in
   *Alacritty*)
-    hyprctl dispatch exec -- \
+    hyprq dispatch exec -- \
       alacritty --class=org.omarchy.screensaver \
       --config-file /usr/share/omarchy/default/alacritty/screensaver.toml \
       -e omarchy-screensaver
     ;;
   *ghostty*)
-    hyprctl dispatch exec -- \
+    hyprq dispatch exec -- \
       ghostty --class=org.omarchy.screensaver \
       --config-file=/usr/share/omarchy/default/ghostty/screensaver \
       --font-size=18 \
       -e omarchy-screensaver
     ;;
   *foot*)
-    hyprctl dispatch exec -- \
+    hyprq dispatch exec -- \
       foot --app-id=org.omarchy.screensaver \
       --config=/usr/share/omarchy/default/foot/screensaver.ini \
       -e omarchy-screensaver
     ;;
   *kitty*)
-    hyprctl dispatch exec -- \
+    hyprq dispatch exec -- \
       kitty --class=org.omarchy.screensaver \
       --override font_size=18 \
       --override window_padding_width=0 \
@@ -83,4 +92,4 @@ else
   fi
 fi
 
-hyprctl dispatch focusmonitor "$focused"
+hyprq dispatch focusmonitor "$focused"

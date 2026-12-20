@@ -99,6 +99,8 @@ STUB
 done
 chmod +x "$TMP"/bin/*
 PATH="$TMP/bin:$PATH"
+# hyprq would otherwise follow the live compositor; these tests assert the legacy lines (hyprq-selftest covers the Lua forms).
+export HYPRQ_MODE=legacy
 export TMP
 
 WA="$SCRIPTS_DIR/workspace-app.sh"
@@ -131,6 +133,20 @@ CURSOR='{"x":5,"y":5}'
 check "unmapped window is ignored (bar wins here)" "$("$WA" context | jq -r '.onDesktop')" "false"
 CURSOR='{"x":9000,"y":9000}'
 check "off every monitor is not desktop" "$("$WA" context | jq -r '.onDesktop')" "false"
+
+# --- Hyprland 0.57 shapes: special and named workspaces have no id (null) ------
+MONITORS_SAVE=$MONITORS; CLIENTS_SAVE=$CLIENTS
+MONITORS=$(jq -c '.[0].specialWorkspace = {"id":null,"name":"special:scratch"}' <<<"$MONITORS_SAVE")
+CLIENTS=$(jq -c '. + [{"class":"pad","pid":500,"mapped":true,"hidden":false,"workspace":{"id":null,"name":"special:scratch"},"at":[0,26],"size":[600,600]}]' <<<"$CLIENTS_SAVE")
+CURSOR='{"x":100,"y":100}'
+check "0.57: window on a shown id-less special workspace is not desktop" "$("$WA" context | jq -r '.onDesktop')" "false"
+MONITORS=$(jq -c '.[0].activeWorkspace = {"id":null,"name":"notes"}' <<<"$MONITORS_SAVE")
+CLIENTS=$(jq -c '. + [{"class":"pad","pid":500,"mapped":true,"hidden":false,"workspace":{"id":null,"name":"special:hidden"},"at":[0,26],"size":[600,600]}]' <<<"$CLIENTS_SAVE")
+check "0.57: id-less window of a hidden workspace does not cover a named one" "$("$WA" context | jq -c '[.workspace,.onDesktop]')" '[null,true]'
+reset
+"$WA" launch; check "0.57: click on a named (id-less) workspace exits 0" "$?" "0"
+check "0.57: click on a named workspace opens nothing" "$(grep -c "omarchy-shell\|gtk-launch\|dispatch exec" "$LOG")" "0"
+MONITORS=$MONITORS_SAVE; CLIENTS=$CLIENTS_SAVE
 
 # --- click over a window does nothing ----------------------------------------
 reset; CURSOR='{"x":1500,"y":500}'

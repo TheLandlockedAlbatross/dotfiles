@@ -17,7 +17,7 @@ RULE_MON=$(hyprctl -j workspacerules | jq -r --argjson ws "$TARGET" '
     ) | .monitor ] | first // empty')
 CUR_MON=$(hyprctl workspaces -j | jq -r ".[] | select(.id == $TARGET) | .monitor")
 if [[ -n $RULE_MON && -n $CUR_MON && $RULE_MON != "$CUR_MON" ]]; then
-    hyprctl dispatch moveworkspacetomonitor "$TARGET" "$RULE_MON" >/dev/null
+    hyprq dispatch moveworkspacetomonitor "$TARGET" "$RULE_MON" >/dev/null
 fi
 
 # Pre-switch workspace background (if feature is active)
@@ -44,16 +44,23 @@ if [[ "$CURRENT" == "$TARGET" ]]; then
     PREV=$(cat "$PREV_FILE" 2>/dev/null)
     if [[ -n "$PREV" && "$PREV" != "$CURRENT" ]]; then
         echo "$CURRENT" > "$PREV_FILE"
-        hyprctl dispatch workspace "$PREV"
+        hyprq dispatch workspace "$PREV"
     fi
 else
     # Update prev only when both current and target have windows
     TGT_WINDOWS=$(hyprctl workspaces -j | jq ".[] | select(.id == $TARGET) | .windows // 0")
-    CUR_WINDOWS=$(hyprctl workspaces -j | jq ".[] | select(.id == $CURRENT) | .windows // 0")
+    # CURRENT is "null" on Hyprland 0.57 when the focused display shows a named workspace (no id);
+    # selecting on that would match every id-less workspace, so it counts as empty and is never
+    # remembered. On 0.56 CURRENT is always a number and this is the same query as before.
+    if [[ $CURRENT =~ ^-?[0-9]+$ ]]; then
+        CUR_WINDOWS=$(hyprctl workspaces -j | jq ".[] | select(.id == $CURRENT) | .windows // 0")
+    else
+        CUR_WINDOWS=0
+    fi
     [[ -z "$TGT_WINDOWS" ]] && TGT_WINDOWS=0
     [[ -z "$CUR_WINDOWS" ]] && CUR_WINDOWS=0
     if (( CUR_WINDOWS > 0 && TGT_WINDOWS > 0 )); then
         echo "$CURRENT" > "$PREV_FILE"
     fi
-    hyprctl dispatch workspace "$TARGET"
+    hyprq dispatch workspace "$TARGET"
 fi
