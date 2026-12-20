@@ -1,36 +1,20 @@
 #!/bin/bash
-# Cycle brightness on focused display clamped at 0/100; clicks move 10 and land on the nearest multiple of 5.
+# Step brightness on this bar's display (WAYBAR_OUTPUT_NAME) or the focused
+# display; clicks move 10 and land on the nearest multiple of 5, clamped at 0/100. A
+# display that is gone or has no brightness control is left alone.
 source "$(dirname "$0")/brightness-lib.sh"
 
 mon=$(target_monitor)
 step="${1:--10}"
+[[ -n "$mon" ]] || exit 0
 
 # Internal panel: dim through the backlight, then gamma below the hardware floor.
 if is_internal "$mon"; then
-  internal_dim "$step"
+  conn_dir "$mon" >/dev/null || exit 0
+  internal_dim "$step" || exit 0
   show_dim_osd "$mon"
   exit 0
 fi
 
-brightness=$(read_brightness "$mon")
-[[ -z "$brightness" ]] && exit 0
-
-abs=${step#-}
-
-if (( abs >= 10 )); then
-  # Move a full step, then land on the nearest multiple of 5 (83 -10 -> 75).
-  next=$(( brightness + step ))
-  (( next > 0 )) && next=$(( (next + 2) / 5 * 5 ))
-else
-  next=$(( brightness + step ))
-fi
-
-# Stop at the ends instead of wrapping around.
-if (( next < 0 )); then
-  next=0
-elif (( next > 100 )); then
-  next=100
-fi
-
-set_brightness "$mon" "$next" >/dev/null
+next=$(adjust_brightness "$mon" "$step") || exit 0
 show_osd "$mon" "$next"

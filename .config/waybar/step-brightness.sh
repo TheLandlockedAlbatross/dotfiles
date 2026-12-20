@@ -1,24 +1,20 @@
 #!/bin/bash
-# Adjust brightness on focused display by a signed delta and show OSD.
+# Adjust brightness on this bar's display (WAYBAR_OUTPUT_NAME) or the focused
+# display by a signed delta and show the OSD. A display that is gone or has no
+# brightness control is left alone.
 source "$(dirname "$0")/brightness-lib.sh"
 
 mon=$(target_monitor)
 step="${1:-+1}"
+[[ -n "$mon" ]] || exit 0
 
 # Internal panel: dim through the backlight, then gamma below the hardware floor.
 if is_internal "$mon"; then
-  internal_dim "$step"
+  conn_dir "$mon" >/dev/null || exit 0
+  internal_dim "$step" || exit 0
   show_dim_osd "$mon"
   exit 0
 fi
 
-cur=$(read_brightness "$mon")
-[[ -z "$cur" ]] && exit 0
-
-step="${step#+}"
-next=$(( cur + step ))
-(( next < 0 )) && next=0
-(( next > 100 )) && next=100
-
-set_brightness "$mon" "$next" >/dev/null
+next=$(adjust_brightness "$mon" "$step") || exit 0
 show_osd "$mon" "$next"
