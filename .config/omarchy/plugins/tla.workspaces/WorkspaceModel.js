@@ -98,10 +98,45 @@ function tooltip(id, place) {
 //                      focused monitor asks.
 // Hyprland also sends the v1 forms (moveworkspace, workspace) next to the v2
 // ones; only the v2 forms count, so one change asks once.
-function needsRefresh(eventName, onFocusedMonitor) {
+//   workspacev2 / createworkspacev2 naming a special or named workspace: every
+//                      bar asks. Hyprland 0.57 sends "special:x,special:x" and
+//                      "notes,notes" where 0.56 sent "-98,special:x" and
+//                      "-1337,notes", and Quickshell keys its workspace
+//                      list by the leading number, so only a fresh list from
+//                      Hyprland is right for those (see eventWorkspace).
+// `eventData` is optional; without it the behaviour is the 0.56-era one.
+function needsRefresh(eventName, onFocusedMonitor, eventData) {
   var name = String(eventName === undefined || eventName === null ? "" : eventName)
   if (name.indexOf("monitor") === 0) return true
   if (name === "moveworkspacev2" || name === "changeworkspaceid" || name === "configreloaded") return true
+  if ((name === "workspacev2" || name === "createworkspacev2") && eventData !== undefined && eventData !== null) {
+    if (!eventWorkspace(eventData).numbered) return true
+  }
   if (name === "workspacev2") return onFocusedMonitor === true
   return false
+}
+
+// The workspace a socket2 v2 payload ("A,NAME") names, on both payload forms:
+//   0.56  "ID,NAME"                     "5,5"  "-98,special:scratch"              "-1337,notes"
+//   0.57  "ADDRESSABLENAME,DISPLAYNAME"  "5,5"  "special:scratch,special:scratch"  "notes,notes"
+// (0.57.2 HLWorkspace.cpp / Monitor.cpp post "{addressableName},{displayName}";
+// a special workspace's display name keeps its "special:" prefix there.)
+// Returns { id, name, special, numbered }: id is the positive workspace number
+// for a numbered workspace and 0 otherwise.
+function eventWorkspace(data) {
+  var text = String(data === undefined || data === null ? "" : data)
+  var comma = text.indexOf(",")
+  var head = comma < 0 ? text : text.slice(0, comma)
+  var tail = comma < 0 ? "" : text.slice(comma + 1)
+  var result = { id: 0, name: tail, special: false, numbered: false }
+  if (/^-?[0-9]+$/.test(head)) {
+    var n = Number(head)
+    if (n > 0) { result.id = n; result.numbered = true }
+    else result.special = tail.indexOf("special:") === 0
+    if (result.special) result.name = tail.slice(8)
+  } else if (head.indexOf("special:") === 0) {
+    result.special = true
+    result.name = head.slice(8)
+  }
+  return result
 }

@@ -466,12 +466,12 @@ Item {
   // three stay lit and nothing truly powers off. dpms hits every display.
   Process {
     id: wakeProcess
-    command: ["bash", "-c", "hyprctl dispatch dpms on; omarchy-system-wake"]
+    command: ["bash", "-c", "hyprq dispatch dpms on; omarchy-system-wake"]
   }
 
   Process {
     id: blankProcess
-    command: ["bash", "-c", "omarchy-brightness-keyboard off; hyprctl dispatch dpms off"]
+    command: ["bash", "-c", "omarchy-brightness-keyboard off; hyprq dispatch dpms off"]
   }
 
   Timer {
