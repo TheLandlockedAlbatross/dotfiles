@@ -11,7 +11,7 @@ directly as `fleet job` (or `fleet-pi job`).
   fleet-pi wait <name> [timeout-s]
   fleet-pi read <name> [messages]                      the last messages, from pi's session file
   fleet-pi ctx <name>                                  tokens in the chat's context, and the cap
-  fleet-pi job [options] <prompt> | --brief FILE       one-shot `pi -p`; queued, one at a time
+  fleet-pi job [options] <prompt> | --brief FILE       one-shot `pi -p`; queued, as many at once as the engine has sessions
       --engine E --name N --cwd DIR --tools read|edit|full --thinking L --timeout S --check CMD --no-sandbox
       --private-home (home folder empty but for DIR, pi's own files and --ro A:B paths) --hide A:B (paths in DIR read empty)
   fleet-pi jobs                                        running and recent jobs
@@ -28,8 +28,9 @@ usual secret folders and the user's runtime dir (D-Bus, keyring). The network st
 because the model is reached over loopback.
 
 Settings: ~/.config/fleet/engines.toml (default, [alias], [engine.NAME] backend/recipe or base_url/model,
-ctx_cap, thinking; [guard] soft_mb, hard_mb, psi). The post-update hook setup-fleet-local.hook writes one
-for the machine when none exists.
+ctx_cap, thinking, sessions; [guard] soft_mb, hard_mb, psi). The post-update hook setup-fleet-local.hook writes one
+for the machine when none exists: engine `local` for its main model and one more engine per further Omarchy text
+model that is set up (named by the recipe's first word, such as inkling).
 Turn ends are read from pi's session file, never from the screen.
 """
 import fcntl
@@ -60,7 +61,7 @@ SECRETS = (".ssh", ".gnupg", ".mozilla", ".claude", ".codex", ".password-store",
            ".config/rclone", ".config/tailscale", ".local/state/omarchy/agent-accounts")
 ENGINE_DEFAULTS = {"backend": "omarchy", "ctx_cap": 60000, "thinking": "low", "chat_thinking": "medium",
                    "context_window": 32768, "max_tokens": 16384, "reasoning": True, "api_key": "none",
-                   "llama_swap": False, "evict_llama_swap": True}
+                   "llama_swap": False, "evict_llama_swap": True, "sessions": 1}
 GUARD_DEFAULTS = {"soft_mb": 5000, "hard_mb": 2500, "psi": 10.0, "llama_swap": "http://127.0.0.1:8012"}
 
 
@@ -173,8 +174,8 @@ def ready(name=None, quiet=False):
     c = conf()
     e = engine(name, c)
     base = c["guard"]["llama_swap"]
-    subprocess.run(["systemctl", "--user", "start", "fleet-guard.service"], capture_output=True)
     if e["backend"] != "omarchy":
+        guard_up()
         try:
             have = endpoint_models(e)
         except Exception as err:
@@ -202,7 +203,11 @@ def ready(name=None, quiet=False):
             print(f"starting {recipe} ...")
         p = subprocess.run(["omarchy-models", "start", recipe], capture_output=True, text=True, timeout=600)
         if p.returncode:
-            die(f"could not start {recipe}: {(p.stderr or p.stdout).strip()[:300]}")
+            # Never stop another engine's model from here: its pilots may have work in flight.
+            others = [r for r in engine_recipes(c) if r != recipe and model_running(r)]
+            hint = (f"\n{', '.join(others)} is loaded and the two do not fit together. When its chats and jobs are done "
+                    f"(fleet list, fleet jobs), free the memory with: omarchy models stop {' '.join(others)}") if others else ""
+            die(f"could not start {recipe}: {(p.stderr or p.stdout).strip()[:300]}{hint}")
         for _ in range(120):
             m = model_state(recipe) or {}
             if m.get("unit") == "active" and m.get("sub_state") == "running":
@@ -210,9 +215,34 @@ def ready(name=None, quiet=False):
             time.sleep(2)
         else:
             die(f"{recipe} did not come up")
+    guard_up()
     if not quiet:
         print(f"{recipe} running")
     return e
+
+
+def engine_recipes(c=None):
+    """Recipes of every Omarchy-backed engine in engines.toml."""
+    return sorted({e["recipe"] for e in (c or conf())["engine"].values() if e["backend"] == "omarchy" and e.get("recipe")})
+
+
+def model_running(recipe):
+    m = model_state(recipe) or {}
+    return m.get("unit") == "active" and m.get("sub_state") == "running"
+
+
+def guard_up():
+    """The memory guard must be running whenever a local model is: start it and say so loudly if it is not."""
+    if os.environ.get("FLEET_PI_NO_GUARD"):  # tests
+        return True
+    for _ in range(2):
+        if subprocess.run(["systemctl", "--user", "is-active", "--quiet", "fleet-guard.service"]).returncode == 0:
+            return True
+        subprocess.run(["systemctl", "--user", "start", "fleet-guard.service"], capture_output=True)
+        time.sleep(1)
+    print("fleet-pi: WARNING: fleet-guard.service is not running, the local model is unguarded (run: fleet-pi setup)", file=sys.stderr)
+    toast("fleet guard is not running", "A local model is loaded without its memory watchdog. Run: fleet-pi setup", True)
+    return False
 
 
 # ---------- sandbox and pi command ----------
@@ -505,13 +535,10 @@ def cmd_job(argv):
     save()
     e = ready(o["engine"] or None, quiet=True)
     meta["engine"] = e["name"]
-    os.makedirs(STATE, exist_ok=True)
-    lock = open(os.path.join(STATE, "job.lock"), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print(f"[{jid}: queued behind a running job]", file=sys.stderr)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = take_slot(int(e["sessions"]), wait=False)
+    if lock is None:
+        print(f"[{jid}: queued behind {'a running job' if int(e['sessions']) < 2 else 'running jobs'}]", file=sys.stderr)
+        lock = take_slot(int(e["sessions"]))
     cmd = pi_argv(e, os.path.join(jdir, "session"), o["tools"], o["thinking"] or e["thinking"]) + ["-p", prompt]
     if o["sandbox"]:
         ext = cmd[cmd.index("--extension") + 1]
@@ -559,6 +586,30 @@ def cmd_job(argv):
         with open(os.path.join(jdir, "check.txt")) as f:
             print(f.read().strip()[-2000:])
     sys.exit(0 if state == "done" else (124 if state == "timeout" else 3 if state == "check-failed" else 1))
+
+
+def take_slot(n, wait=True):
+    """Hold one of the first n job slots (n = the engine's `sessions`: how many requests its server runs side by
+    side). Slot 0 is job.lock, the one lock every job took before engines had sessions, so a one-session engine
+    still queues behind anything running. Returns the open lock file, or None when wait is False and all are busy."""
+    os.makedirs(STATE, exist_ok=True)
+    n = max(1, n)
+    paths = [os.path.join(STATE, "job.lock" if i == 0 else f"job.{i}.lock") for i in range(n)]
+    while True:
+        for path in paths:
+            f = open(path, "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except OSError:
+                f.close()
+        if not wait:
+            return None
+        if n == 1:  # one slot: block on it, so jobs run in the order they queued as before
+            f = open(paths[0], "w")
+            fcntl.flock(f, fcntl.LOCK_EX)
+            return f
+        time.sleep(0.5)
 
 
 def job_metas():
@@ -718,14 +769,14 @@ def detect():
             st = json.loads(subprocess.run(["omarchy-models", "status", "--json"], capture_output=True, text=True, timeout=30).stdout)
         except (ValueError, OSError, subprocess.TimeoutExpired):
             st = {}
-        text = {r: m for r, m in (st.get("models") or {}).items() if m.get("kind") == "text" and m.get("fits") is not False and not m.get("error")}
-        pick = st.get("last") if st.get("last") in text else next(iter(text), None)
+        # Every text model that is set up, loaded or not. "fits" only says whether one could start beside what
+        # is loaded this minute, so it does not decide anything here.
+        text = {r: m for r, m in (st.get("models") or {}).items() if m.get("kind") == "text" and not m.get("error")
+                and m.get("unit") != "installing"}
+        # The default engine: Omarchy's best pick for this machine if it is set up, else the last one started.
+        pick = next((r for r in (st.get("best"), st.get("last")) if r in text), None) or next(iter(text), None)
         if pick:
-            m = text[pick]
-            ctx = int(m.get("ctx") or 32768)
-            ram = float((m.get("observed") or {}).get("ram_used_gib") or 0) * 1024
-            return ({"backend": "omarchy", "recipe": pick, "ctx_cap": min(60000, int(ctx * 0.6)),
-                     "evict_llama_swap": ram > total / 2}, f"omarchy-agent-local-model-{pick}.service")
+            return omarchy_engine(pick, text[pick], total), f"omarchy-agent-local-model-{pick}.service"
     base = GUARD_DEFAULTS["llama_swap"]
     try:
         with urllib.request.urlopen(base + "/v1/models", timeout=5) as r:
@@ -739,6 +790,102 @@ def detect():
     window = llama_swap_window(pick) or 32768
     return ({"backend": "endpoint", "base_url": base + "/v1", "model": pick, "context_window": window,
              "ctx_cap": min(60000, int(window * 0.6)), "llama_swap": True, "evict_llama_swap": False}, "llama-swap.service")
+
+
+def guard_units(engines):
+    """The systemd units that serve the engines' models: the guard runs while any of them does."""
+    out = []
+    for e in engines:
+        u = (f"omarchy-agent-local-model-{e.get('recipe')}.service" if e.get("backend") == "omarchy" and e.get("recipe")
+             else "llama-swap.service" if e.get("llama_swap") else None)
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def guard_unit_text(units, exe):
+    """fleet-guard.service: wanted by every unit that serves a local model and stopped when none of them runs
+    (StopWhenUnneeded), so whichever engine is loaded is guarded. With no unit to follow it runs always."""
+    u = " ".join(units)
+    head = f"StopWhenUnneeded=yes\nAfter={u}\n" if units else ""
+    return ("[Unit]\nDescription=fleet guard: memory watchdog while a local model is loaded\n" + head +
+            f"\n[Service]\nExecStart={exe} guard\nRestart=on-failure\nRestartSec=2\nNice=-5\n"
+            f"\n[Install]\nWantedBy={u or 'default.target'}\n")
+
+
+# What a measurement on this recipe showed, where the general rule would be wrong.
+MEASURED = {"inkling-2-mini-gufo": {"ctx_cap": 100000}}   # 12/20/26: cold prefill 1,500-1,800 tok/s, 100K tokens in 67 s
+
+
+def recipe_sessions(recipe):
+    """How many requests the model's server runs side by side: the --sessions argument of the recipe it was set
+    up with (1 when it has none). Read from Omarchy's manifest of the model."""
+    path = os.path.join(os.environ.get("XDG_STATE_HOME") or f"{HOME}/.local/state", "omarchy", "agent-local", "models", f"{recipe}.json")
+    try:
+        with open(path) as f:
+            args = ((json.load(f).get("recipe") or {}).get("server") or {}).get("args") or []
+        return max(1, int(args[args.index("--sessions") + 1]))
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 1
+
+
+def omarchy_engine(recipe, m, total_mb):
+    """engines.toml settings for a set-up Omarchy text model, from its row in `omarchy models status --json`."""
+    ctx = int(m.get("ctx") or 32768)
+    ram = float((m.get("observed") or {}).get("ram_used_gib") or 0) * 1024
+    e = {"backend": "omarchy", "recipe": recipe, "ctx_cap": min(60000, int(ctx * 0.6)), "evict_llama_swap": ram > total_mb / 2}
+    n = recipe_sessions(recipe)
+    if n > 1:
+        e["sessions"] = n
+    e.update(MEASURED.get(recipe, {}))
+    return e
+
+
+def engine_name(recipe, taken):
+    """A short engine name for a recipe: its leading letters (inkling-2-mini-gufo -> inkling), the whole id if taken."""
+    import re
+    short = (re.match(r"[a-z]+", recipe.lower()) or [recipe])[0]
+    return short if short not in taken else recipe
+
+
+def detect_more(default_recipe):
+    """The other Omarchy text models set up here, as {engine name: settings}: each becomes an engine of its own
+    beside `local`, so a second model (Inkling beside Flash Next) is usable right after an update. Nothing is started."""
+    if not shutil.which("omarchy-models"):
+        return {}
+    try:
+        st = json.loads(subprocess.run(["omarchy-models", "status", "--json"], capture_output=True, text=True, timeout=30).stdout)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return {}
+    total = mem_total_mb()
+    taken = {"local"} | ({"qwen"} if "qwen" in (default_recipe or "").lower() else set())
+    out = {}
+    for r, m in sorted((st.get("models") or {}).items()):
+        if r == default_recipe or m.get("kind") != "text" or m.get("error") or m.get("unit") == "installing":
+            continue
+        name = engine_name(r, taken)
+        taken.add(name)
+        out[name] = omarchy_engine(r, m, total)
+    return out
+
+
+def engines_toml(found, more, total_mb, soft, host, day):
+    """The text of an auto-generated engines.toml: `local` is `found`, `more` are further engines by name."""
+    ident = found.get("recipe") or found.get("model")
+    lines = [AUTO + f" on {day} for {host} ({total_mb // 1024} GiB RAM).",
+             "# It is rewritten after every Omarchy update while this first line stays; delete the line to keep your edits.",
+             "", 'default = "local"', ""]
+    if "qwen" in ident.lower():
+        lines += ["[alias]", 'qwen = "local"', ""]
+    lines += ["[engine.local]"] + [f"{k} = {toml_value(v)}" for k, v in found.items()]
+    lines += ['thinking = "low"', 'chat_thinking = "medium"', ""]
+    for name, e in more.items():
+        lines += [f"# Another model set up on this machine. If it does not fit in memory beside the default one, `fleet-pi ready {name}`",
+                  "# refuses while the other is loaded and never stops it: omarchy models stop <recipe> once its chats and jobs are done.",
+                  f"[engine.{name}]"] + [f"{k} = {toml_value(v)}" for k, v in e.items()] + ['thinking = "low"', 'chat_thinking = "medium"', ""]
+    lines += ["[guard]", f"soft_mb = {soft}   # interrupt local chats and jobs below this much available memory",
+              f"hard_mb = {soft // 2}   # stop the model below this", "psi = 10.0", f'llama_swap = "{GUARD_DEFAULTS["llama_swap"]}"', ""]
+    return "\n".join(lines)
 
 
 def toml_value(v):
@@ -774,11 +921,10 @@ def cmd_setup(argv):
     except OSError:
         pass
     unit = None
+    units = None
     if existing is not None and not existing.startswith(AUTO) and not force:
         e = conf()["engine"]
-        d = e.get(conf()["default"]) or {}
-        unit = (f"omarchy-agent-local-model-{d.get('recipe')}.service" if d.get("backend") == "omarchy"
-                else "llama-swap.service" if d.get("llama_swap") else None)
+        units = guard_units(e.values())
         step(3, f"engines.toml: hand-edited, left alone ({', '.join(e) or 'no engines'})")
     else:
         found, unit = detect()
@@ -790,17 +936,12 @@ def cmd_setup(argv):
             total = mem_total_mb()
             soft = max(3000, min(6000, total * 5 // 100))
             ident = found.get("recipe") or found.get("model")
-            lines = [AUTO + f" on {time.strftime('%F')} for {os.uname().nodename} ({total // 1024} GiB RAM).",
-                     "# It is rewritten after every Omarchy update while this first line stays; delete the line to keep your edits.",
-                     "", 'default = "local"', ""]
-            if "qwen" in ident.lower():
-                lines += ["[alias]", 'qwen = "local"', ""]
-            lines += ["[engine.local]"] + [f"{k} = {toml_value(v)}" for k, v in found.items()]
-            lines += ['thinking = "low"', 'chat_thinking = "medium"', "", "[guard]", f"soft_mb = {soft}   # interrupt local chats and jobs below this much available memory",
-                      f"hard_mb = {soft // 2}   # stop the model below this", "psi = 10.0", f'llama_swap = "{GUARD_DEFAULTS["llama_swap"]}"', ""]
-            body = "\n".join(lines)
+            more = detect_more(found.get("recipe")) if found["backend"] == "omarchy" else {}
+            units = guard_units([found, *more.values()])
+            body = engines_toml(found, more, total, soft, os.uname().nodename, time.strftime("%F"))
             same = existing is not None and existing.split("\n", 1)[-1] == body.split("\n", 1)[-1]
             step(3, f"engines.toml: {found['backend']} {ident}, ctx cap {found['ctx_cap']}, guard {soft}/{soft // 2} MB"
+                 + "".join(f"; also engine {n} = {e['recipe']} (sessions {e.get('sessions', 1)}, ctx cap {e['ctx_cap']})" for n, e in more.items())
                  + (" (unchanged)" if same else " -> written") + (" (dry)" if dry and not same else ""))
             if not dry and not same:
                 os.makedirs(os.path.dirname(CONF), exist_ok=True)
@@ -810,10 +951,10 @@ def cmd_setup(argv):
                 os.replace(tmp, CONF)
     # 4. the guard, tied to whatever serves the model
     unit_path = os.path.join(UNIT_DIR, "fleet-guard.service")
-    bind = f"BindsTo={unit}\nAfter={unit}\n" if unit else ""
-    text = ("[Unit]\nDescription=fleet guard: memory watchdog while the local model is loaded\n" + bind +
-            f"\n[Service]\nExecStart={os.path.realpath(__file__)} guard\nRestart=on-failure\nRestartSec=2\nNice=-5\n"
-            f"\n[Install]\nWantedBy={unit or 'default.target'}\n")
+    if units is None:
+        units = [unit] if unit else []
+    unit = " ".join(units) or None
+    text = guard_unit_text(units, os.path.realpath(__file__))
     try:
         cur = open(unit_path).read()
     except OSError:
@@ -833,7 +974,8 @@ def cmd_setup(argv):
                 f.write(text)
             subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
             subprocess.run(["systemctl", "--user", "reenable", "fleet-guard.service"], capture_output=True)
-            active = unit and subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True).stdout.strip() == "active"
+            active = any(subprocess.run(["systemctl", "--user", "is-active", u], capture_output=True, text=True).stdout.strip() == "active"
+                         for u in units)
             subprocess.run(["systemctl", "--user", "restart" if active else "stop", "fleet-guard.service"], capture_output=True)
     # 5. offline self-test
     test = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fleet-pi-test")
