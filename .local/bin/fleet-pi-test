@@ -64,5 +64,48 @@ class T(unittest.TestCase):
         body = open(path).read()
         self.assertEqual((provider, model), ("fleet-local", "m"))
         self.assertIn('"baseUrl": "http://x/v1"', body); self.assertIn('"contextWindow": 4096', body); self.assertIn("registerProvider", body)
+    def test_guard_units(self):
+        self.conf_file('[engine.a]\nrecipe = "r1"\n[engine.b]\nrecipe = "r2"\n[engine.c]\nbackend = "endpoint"\nbase_url = "http://x/v1"\nmodel = "m"\nllama_swap = true\n'
+                       '[engine.d]\nrecipe = "r1"\n[engine.e]\nbackend = "endpoint"\nbase_url = "http://y/v1"\nmodel = "m"\n')
+        units = fp.guard_units(fp.conf()["engine"].values())
+        self.assertEqual(units, ["omarchy-agent-local-model-r1.service", "omarchy-agent-local-model-r2.service", "llama-swap.service"])
+        self.assertEqual(fp.engine_recipes(), ["r1", "r2"])
+        text = fp.guard_unit_text(units, "/x/fleet-pi")
+        self.assertIn("WantedBy=" + " ".join(units) + "\n", text); self.assertIn("StopWhenUnneeded=yes", text)
+        self.assertNotIn("BindsTo", text); self.assertIn("ExecStart=/x/fleet-pi guard", text)
+        none = fp.guard_unit_text([], "/x/fleet-pi")
+        self.assertIn("WantedBy=default.target", none); self.assertNotIn("StopWhenUnneeded", none)
+    def test_job_slots(self):
+        d = tempfile.mkdtemp(); old = fp.STATE; fp.STATE = d; self.addCleanup(setattr, fp, "STATE", old)
+        a = fp.take_slot(1, wait=False); self.assertTrue(a.name.endswith("/job.lock"))
+        self.assertIsNone(fp.take_slot(1, wait=False))             # one session: the second job queues
+        b = fp.take_slot(2, wait=False); self.assertTrue(b.name.endswith("/job.1.lock"))
+        self.assertIsNone(fp.take_slot(2, wait=False))             # two sessions: the third job queues
+        a.close(); c = fp.take_slot(2, wait=False); self.assertTrue(c.name.endswith("/job.lock"))
+        b.close(); c.close(); e = fp.take_slot(0, wait=False); self.assertIsNotNone(e); e.close()
+        self.conf_file('[engine.a]\nrecipe = "r1"\n[engine.b]\nrecipe = "r2"\nsessions = 2\n')
+        self.assertEqual((fp.engine("a")["sessions"], fp.engine("b")["sessions"]), (1, 2))
+    def test_setup_engines(self):
+        d = tempfile.mkdtemp(); os.makedirs(d + "/omarchy/agent-local/models")
+        json.dump({"recipe": {"server": {"args": ["--speculative", "x", "--sessions", "2"]}}}, open(d + "/omarchy/agent-local/models/inkling-2-mini-gufo.json", "w"))
+        old = os.environ.get("XDG_STATE_HOME"); os.environ["XDG_STATE_HOME"] = d
+        self.addCleanup(lambda: os.environ.pop("XDG_STATE_HOME") if old is None else os.environ.__setitem__("XDG_STATE_HOME", old))
+        self.assertEqual((fp.recipe_sessions("inkling-2-mini-gufo"), fp.recipe_sessions("none")), (2, 1))
+        ink = fp.omarchy_engine("inkling-2-mini-gufo", {"ctx": 262144, "observed": {"ram_used_gib": 34.2}}, 124000)
+        self.assertEqual((ink["sessions"], ink["ctx_cap"], ink["evict_llama_swap"]), (2, 100000, False))
+        q = fp.omarchy_engine("qwen3.8-flash-next-gufo", {"ctx": 262144, "observed": {"ram_used_gib": 93.3}}, 124000)
+        self.assertEqual((q.get("sessions"), q["ctx_cap"], q["evict_llama_swap"]), (None, 60000, True))
+        self.assertEqual(fp.engine_name("inkling-2-mini-gufo", {"local", "qwen"}), "inkling")
+        self.assertEqual(fp.engine_name("qwen3.8-27b-gufo", {"local", "qwen"}), "qwen3.8-27b-gufo")
+        body = fp.engines_toml(q, {"inkling": ink}, 124000, 6000, "host", "2026-12-20")
+        self.assertTrue(body.startswith(fp.AUTO))
+        f = tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False); f.write(body); f.close(); self.addCleanup(os.unlink, f.name)
+        oldc = fp.CONF; fp.CONF = f.name; self.addCleanup(setattr, fp, "CONF", oldc)
+        c = fp.conf()
+        self.assertEqual(list(c["engine"]), ["local", "inkling"]); self.assertEqual(c["default"], "local")
+        self.assertEqual(fp.engine("qwen")["recipe"], "qwen3.8-flash-next-gufo"); self.assertEqual(fp.engine("inkling")["sessions"], 2)
+        self.assertEqual(c["guard"]["soft_mb"], 6000); self.assertEqual(len(fp.guard_units(c["engine"].values())), 2)
+        solo = fp.engines_toml({"backend": "endpoint", "base_url": "http://x/v1", "model": "m"}, {}, 62000, 3100, "h", "d")
+        self.assertNotIn("[alias]", solo); self.assertIn("[engine.local]", solo)
 
 unittest.main(argv=[sys.argv[0]], verbosity=1)

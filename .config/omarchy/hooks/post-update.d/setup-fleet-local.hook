@@ -1,7 +1,8 @@
 #!/bin/bash
 # Keep fleet's local-model engine set up after every Omarchy update (safe to run by hand any time).
 # Same hook on every machine; what it sets up depends on what the machine has:
-#   Claudius (128 GB, Strix Halo): the Omarchy recipe that is set up (Qwen3.8 Flash Next).
+#   Claudius (128 GB, Strix Halo): the Omarchy recipes that are set up (Qwen3.8 Flash Next as engine "local",
+#     Inkling 2 Mini as engine "inkling").
 #   Hamlet (64 GB, RTX 4090): an Omarchy text model once one is set up there, until then a
 #     llama-swap model (first match of FLEET_LOCAL_MODELS, default qwen3.8-27b-96k, qwen3.8-27b, ...).
 #
@@ -9,9 +10,13 @@
 #   1. checks pi, bwrap, herdr and fleet are installed
 #   2. installs or updates herdr's pi integration (without it every pi turn reads as idle)
 #   3. writes ~/.config/fleet/engines.toml for the model found here: engine "local", a context cap of
-#      60% of the model's window (at most 60K), guard limits at 5% and 2.5% of RAM. A file whose
-#      "auto-generated" first line was deleted is left alone.
-#   4. writes and enables fleet-guard.service, bound to whatever serves the model
+#      60% of the model's window (at most 60K), guard limits at 5% and 2.5% of RAM. Every further Omarchy
+#      text model that is set up gets an engine of its own, named by the recipe's first word (inkling-2-mini-gufo
+#      -> "inkling"), with `sessions` taken from the recipe's --sessions (that many `fleet job` runs at once) and
+#      any measured context cap fleet-pi knows for it. A file whose "auto-generated" first line was deleted is
+#      left alone.
+#   4. writes and enables fleet-guard.service, wanted by every unit that serves an engine's model, so the
+#      guard runs while any of them is loaded and stops when none is
 #   5. runs the offline self-test
 # It never downloads, starts or stops a model, and needs no sudo.
 
