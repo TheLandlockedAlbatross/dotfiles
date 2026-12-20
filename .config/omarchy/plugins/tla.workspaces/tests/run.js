@@ -1,7 +1,7 @@
 // node tests/run.js : unit tests for WorkspaceModel.js (strips the QML .pragma line)
 const fs = require('fs'), path = require('path'), assert = require('assert');
 const src = fs.readFileSync(path.join(__dirname, '..', 'WorkspaceModel.js'), 'utf8').replace(/^\.pragma.*$/m, '');
-const M = new Function(src + '; return { parseSlots, parseMode, placement, label, labelStyle, tooltip, needsRefresh, slotIndex };')();
+const M = new Function(src + '; return { parseSlots, parseMode, placement, label, labelStyle, tooltip, needsRefresh, slotIndex, eventWorkspace };')();
 const slots = M.parseSlots('0\tAOC A\n1\tAOC B\n2\tAOC C\n3\tAOC D\n');
 let n = 0; const t = (name, fn) => { fn(); n++; };
 t('parse', () => assert.deepStrictEqual(slots, { 0: 'AOC A', 1: 'AOC B', 2: 'AOC C', 3: 'AOC D' }));
@@ -26,5 +26,22 @@ t('refresh events', () => {
   assert.strictEqual(M.needsRefresh('workspacev2', undefined), false);
   for (const e of ['workspace', 'moveworkspace', 'focusedmon', 'focusedmonv2', 'activewindow', 'openwindow', '', undefined, null])
     assert.strictEqual(M.needsRefresh(e, true), false, String(e));
+});
+t('event payloads, both Hyprland forms', () => {
+  assert.deepStrictEqual(M.eventWorkspace('5,5'), { id: 5, name: '5', special: false, numbered: true });
+  assert.deepStrictEqual(M.eventWorkspace('-98,special:scratch'), { id: 0, name: 'scratch', special: true, numbered: false });
+  assert.deepStrictEqual(M.eventWorkspace('special:scratch,special:scratch'), { id: 0, name: 'scratch', special: true, numbered: false });
+  assert.deepStrictEqual(M.eventWorkspace('-1337,notes'), { id: 0, name: 'notes', special: false, numbered: false });
+  assert.deepStrictEqual(M.eventWorkspace('notes,notes'), { id: 0, name: 'notes', special: false, numbered: false });
+  assert.deepStrictEqual(M.eventWorkspace('12,12'), { id: 12, name: '12', special: false, numbered: true });
+  assert.deepStrictEqual(M.eventWorkspace(undefined), { id: 0, name: '', special: false, numbered: false });
+});
+t('refresh on special or named payloads', () => {
+  for (const d of ['-98,special:scratch', 'special:scratch,special:scratch', 'notes,notes', '-1337,notes'])
+    { assert.strictEqual(M.needsRefresh('workspacev2', false, d), true, d); assert.strictEqual(M.needsRefresh('createworkspacev2', false, d), true, d); }
+  assert.strictEqual(M.needsRefresh('workspacev2', false, '12,12'), false);
+  assert.strictEqual(M.needsRefresh('workspacev2', true, '12,12'), true);
+  assert.strictEqual(M.needsRefresh('createworkspacev2', true, '12,12'), false);
+  assert.strictEqual(M.needsRefresh('workspace', true, 'special:x'), false);
 });
 console.log(`ok ${n} tests`);

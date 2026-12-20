@@ -54,6 +54,9 @@ BarWidget {
   // The stock widget's IPC relays these to every instance by module name,
   // which is now this wrapper's.
   function refresh() { if (clock) clock.refresh() }
+  // 4.6: omarchy-clock-resync.service calls `omarchy.clock resync` after a
+  // wake or clock step; the stock IPC relays it here by module name.
+  function resync() { if (clock && typeof clock.resync === "function") clock.resync() }
   function cycleFormat() { if (clock) clock.cycleFormat() }
   function toggleWeekStart() { if (clock) clock.toggleWeekStart() }
 

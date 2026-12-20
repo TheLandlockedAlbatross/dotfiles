@@ -94,7 +94,7 @@ BarWidget {
   Connections {
     target: Hyprland
     function onRawEvent(event) {
-      if (Model.needsRefresh(event ? event.name : "", root.onFocusedMonitor)) refreshSoon.restart()
+      if (Model.needsRefresh(event ? event.name : "", root.onFocusedMonitor, event ? event.data : undefined)) refreshSoon.restart()
     }
   }
 
@@ -120,11 +120,11 @@ BarWidget {
     var filter = root.screenName !== "" && Hyprland.monitors.values.length > 1
     for (var i = 0; i < values.length; i++) {
       var ws = values[i]
-      if (ws.id <= 0) continue
+      if (!(ws.id > 0)) continue  // special/named, or a key Quickshell could not parse
       if (!filter || (ws.monitor && ws.monitor.name === root.screenName)) ids.push(ws.id)
     }
     var f = Hyprland.focusedWorkspace
-    if (ids.length === 0 && f && f.id > 0) ids.push(f.id)
+    if (ids.length === 0 && f && f.id > 0) ids.push(f.id)  // false for NaN too
     ids.sort(function(a, b) { return a - b })
     return ids
   }
@@ -144,7 +144,7 @@ BarWidget {
   }
 
   function focusWorkspace(id) {
-    if (root.bar) root.bar.run("hyprctl dispatch workspace " + id)
+    if (root.bar) root.bar.run("hyprq dispatch workspace " + id)
   }
 
   readonly property real trailingGap: root.vertical ? 0 : Style.spaceReal(1.5)

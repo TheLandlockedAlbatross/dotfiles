@@ -433,7 +433,7 @@ Item {
       visible: !remapGuard.remapping && !root.suspended && !root.externalOwner
       anchors { top: true; bottom: true; left: true; right: true }
 
-      ScreenMoveRemap {
+      TlaScreenMoveRemap {
         id: remapGuard
         window: panel
       }
