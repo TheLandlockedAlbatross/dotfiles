@@ -242,3 +242,6 @@
 !.local/bin/omarchy-launch-walker
 !.local/bin/omarchy-swayosd-client
 !.local/bin/omarchy-tz-select
+!.local/bin/hyprq
+!.local/bin/hyprq-selftest
+!.config/hypr/scripts/tests/lua_port_extract.lua
