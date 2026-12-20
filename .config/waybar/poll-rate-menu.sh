@@ -1,8 +1,10 @@
 #!/bin/bash
 STATE_FILE="/tmp/waybar-poll-rate"
-STEPS=("0.1" "0.25" "0.5" "1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "30" "60")
+# Same steps as poll-rate.sh. The bar widget has its own panel now; this walker menu is the fallback.
+read -ra STEPS <<< "$("$HOME/.config/waybar/poll-rate.sh" steps)"
 
-current_idx=$(cat "$STATE_FILE" 2>/dev/null || echo 3)
+"$HOME/.config/waybar/poll-rate.sh" value >/dev/null   # creates the state file if missing
+current_idx=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
 current_val=${STEPS[$current_idx]}
 
 # Build menu with current value marked
