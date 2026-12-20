@@ -224,6 +224,7 @@
 !.local/bin/csudo
 # Piloted Claude chats (hidden herdr session) and herdr chat resume
 !.local/bin/fleet
+!.local/bin/herdr-pilots
 !.local/bin/herdr-claude-resume
 !.local/bin/pilot-rc
 !.config/systemd/user/pilot-rc.service

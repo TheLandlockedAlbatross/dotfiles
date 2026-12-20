@@ -13,13 +13,21 @@ the end. Pressing the active mode's key turns the mode off.
 Run by Herdr as a plugin (startup hook, toggle actions, event hooks) or by hand
 with HERDR_SOCKET_PATH pointed at any session's socket.
 
+Pilots view (default session only): the Agents panel lists only pilot chats.
+The heading itself reads "pilots" when the session is opened with herdr-pilots. A pilot is a chat on record in the fleet tool's pilots.tsv
+(written by `fleet spawn` / `fleet name` from that chat) or one whose title
+starts with "pilot". The fleet session, which holds the chats the pilots run,
+is never filtered. The `pilots` action shows every chat again, and back.
+
 State lives in HERDR_PLUGIN_STATE_DIR/state.json:
+  pilots       bool, default on in the default session; pilot_panes is the last filter sent
   enabled      bool
   mode         "recent" | "ctx"
   saved_order  {workspace_id: [tab_id, ...]} captured when the mode was turned on
 """
 import json
 import os
+import re
 import socket
 import sys
 
@@ -42,6 +50,10 @@ RECENT_SORT = [
 # Agents without a reported context fall after the rest (missing stays last).
 CTX_SORT = [{"field": {"token": CTX_TOKEN}, "order": "desc"}] + RECENT_SORT
 MODES = {"recent": ("recent", RECENT_SORT), "ctx": ("context", CTX_SORT)}
+# The session you look at keeps its socket straight in ~/.config/herdr; named sessions sit under sessions/<name>.
+DEFAULT_SESSION = os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(SOCKET)))) != "sessions"
+PILOTS_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "fleet", "pilots.tsv")
+PILOT_TITLE = re.compile(r"^pilot\b", re.I)
 
 
 def call(method, params=None):
@@ -93,9 +105,45 @@ def tabs_by_workspace():
     return order
 
 
-def apply_view(mode):
-    label, sort = MODES[mode]
-    call("agent.view.set", {"source": SOURCE, "label": label, "sort": sort})
+def pilots_on(state):
+    return DEFAULT_SESSION and state.get("pilots", True)
+
+
+def pilot_panes(agents=None):
+    """Pane ids of the pilot chats: on record with the fleet tool, or titled "pilot ..."."""
+    try:
+        with open(PILOTS_FILE) as f:
+            recorded = {line.split("\t", 1)[0] for line in f if line.strip()}
+    except OSError:
+        recorded = set()
+    if agents is None:
+        agents = call("agent.list")["agents"]
+    return sorted(a["pane_id"] for a in agents
+                  if (a.get("agent_session") or {}).get("value") in recorded
+                  or PILOT_TITLE.match(a.get("terminal_title_stripped") or a.get("name") or ""))
+
+
+def apply_view(state, agents=None):
+    """Send the panel view for this state: pilots filter, sort mode, both or neither."""
+    params = {"source": SOURCE}
+    labels = []
+    panes = pilot_panes(agents) if pilots_on(state) else []
+    if panes:  # with no pilot running, show everything instead of an empty panel
+        params["filter"] = {"op": "in", "field": "pane_id", "values": panes}
+    elif DEFAULT_SESSION:
+        labels.append("all chats")  # the heading of this session reads "pilots" (herdr-pilots)
+    if state.get("enabled"):
+        label, sort = MODES[state.get("mode", "recent")]
+        params["sort"] = sort
+        labels.append(label)
+    if state.get("pilot_panes", []) != panes:
+        state["pilot_panes"] = panes
+        save_state(state)
+    if not labels and "filter" not in params:
+        call("agent.view.clear", {"source": SOURCE})
+        return
+    params["label"] = ": ".join(labels) or "only"
+    call("agent.view.set", params)
 
 
 def clear_view():
@@ -119,7 +167,7 @@ def turn_on(state, mode):
     state["enabled"] = True
     state["mode"] = mode
     save_state(state)
-    apply_view(mode)
+    apply_view(state)
     resort_all(mode)
     notify(f"{mode}: on", BLURB[mode])
 
@@ -136,7 +184,7 @@ def turn_off(state):
     state["enabled"] = False
     save_state(state)
     try:
-        clear_view()
+        apply_view(state)
     except Exception:
         pass
     restore_order(state.get("saved_order", {}))
@@ -205,7 +253,22 @@ def resort_all(mode="recent"):
         apply_order(wid, desired_order(wid, tabs, agents, mode))
 
 
+def toggle_pilots(state):
+    if not DEFAULT_SESSION:
+        notify("pilots view", "only in the default session")
+        return
+    state["pilots"] = not state.get("pilots", True)
+    save_state(state)
+    apply_view(state)
+    notify("pilots only" if state["pilots"] else "all chats", "Agents panel")
+
+
 def on_event(state):
+    if pilots_on(state):
+        # A pilot started, stopped or was renamed: refresh the filter only when the set changed.
+        agents = call("agent.list")["agents"]
+        if pilot_panes(agents) != state.get("pilot_panes", []):
+            apply_view(state, agents)
     if state.get("enabled"):
         resort_all(state.get("mode", "recent"))
 
@@ -223,9 +286,11 @@ def main():
     elif cmd == "off":
         if state.get("enabled"):
             turn_off(state)
+    elif cmd == "pilots":
+        toggle_pilots(state)
     elif cmd == "startup":
-        if state.get("enabled"):
-            apply_view(state.get("mode", "recent"))
+        state.pop("pilot_panes", None)
+        apply_view(state)
     elif cmd in ("event", "resort"):
         on_event(state)
     elif cmd == "ctx-changed":
@@ -234,6 +299,7 @@ def main():
             resort_all("ctx")
     elif cmd == "status":
         print(json.dumps({"enabled": state.get("enabled", False), "mode": state.get("mode", "recent"),
+                          "pilots": pilots_on(state), "pilot_panes": state.get("pilot_panes", []),
                           "source": SOURCE, "socket": SOCKET, "state_file": STATE_FILE}))
     else:
         print(f"unknown command {cmd}", file=sys.stderr)

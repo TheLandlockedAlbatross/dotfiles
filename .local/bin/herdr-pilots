@@ -1,0 +1,32 @@
+#!/bin/bash
+# herdr-pilots: the herdr you look at, with its sidebar heading reading "pilots" instead of "agents".
+#
+# The default session's Agents panel lists only pilot chats (the tla.recent plugin filters it); the
+# chats the pilots run live in the fleet session (`fleet attach`), whose panel keeps the stock
+# "agents" heading. Herdr has no setting for that heading, so this runs a copy of the installed
+# binary with the one word swapped (same length, one occurrence). The copy is remade whenever the
+# installed herdr changes; if the heading cannot be found exactly once, the stock binary runs.
+#
+#   herdr-pilots [herdr args...]     same as herdr
+set -u
+src=$(command -v -p herdr || echo /usr/bin/herdr)
+dir=${XDG_CACHE_HOME:-$HOME/.cache}/herdr-pilots
+dst=$dir/herdr
+if [[ ! -x $dst || $src -nt $dst ]]; then
+    mkdir -p "$dir"
+    python3 - "$src" "$dst" <<'PY' || exec "$src" "$@"
+import os, sys
+src, dst = sys.argv[1:]
+data = open(src, "rb").read()
+old = "✓ agentsgrouped".encode()   # the heading literal with its neighbours in the binary
+new = "✓ pilotsgrouped".encode()
+if data.count(old) != 1:
+    sys.exit(f"herdr-pilots: heading not found exactly once in {src}; running stock herdr")
+tmp = f"{dst}.{os.getpid()}"
+with open(tmp, "wb") as f:
+    f.write(data.replace(old, new))
+os.chmod(tmp, 0o755)
+os.replace(tmp, dst)
+PY
+fi
+exec "$dst" "$@"
