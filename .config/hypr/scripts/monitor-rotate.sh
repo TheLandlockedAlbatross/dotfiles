@@ -33,5 +33,5 @@ else
     label="landscape"
 fi
 
-hyprctl keyword monitor "$name,${phys_w}x${phys_h}@${rate},${x}x${y},${scale},transform,${new_transform}"
+hyprq keyword monitor "$name,${phys_w}x${phys_h}@${rate},${x}x${y},${scale},transform,${new_transform}"
 notify-send "Display" "$name → $label" -t 2000

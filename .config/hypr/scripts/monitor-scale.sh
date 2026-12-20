@@ -17,8 +17,11 @@
 # monitor description), else its connector-name line; with neither, a desc:
 # line is added.
 #
+# Each write also refreshes the file's Lua twin in lua-port/ (hypr_lua_twin.py), so a
+# Hyprland 0.57 Lua session starts with the same scale; live apply goes through hyprq.
+#
 # Optional overrides for tests: MONITOR_SCALE_MONITORS_JSON (instead of
-# `hyprctl monitors -j`), MONITOR_SCALE_DRY_RUN=1 (no hyprctl, no notify).
+# `hyprctl monitors -j`), MONITOR_SCALE_DRY_RUN=1 (no hyprctl, no notify, no Lua twin).
 set -euo pipefail
 
 hypr="$HOME/.config/hypr"
@@ -138,13 +141,20 @@ if [[ $after != "$before" ]]; then
   mkdir -p "$(dirname "$target")"
   write_atomic "$target" "$after" || true
 fi
+# The Lua twin of the file (lua-port/monitors.lua or lua-port/conf.d/50-monitor-scale.lua) for a
+# Hyprland 0.57 Lua session, which ignores the .conf; skipped when there is no lua-port, and in a
+# dry run (tests), which must not touch any lua-port. A failed twin is logged by the helper to
+# ${XDG_STATE_HOME:-~/.local/state}/hypr-lua-twin.log.
+if (( ! dry )); then
+  python3 "$(dirname "$(realpath "$0")")/hypr_lua_twin.py" "$target" || true
+fi
 # Saved = the file now holds the line (also true when it already did).
 saved=false
 grep -qxF -- "$line" "$target" 2>/dev/null && saved=true
 
 # Apply the line live under the connector name (keeps mode, position, extras).
 if (( ! dry )); then
-  hyprctl keyword monitor "$name, $rest" >/dev/null
+  hyprq keyword monitor "$name, $rest" >/dev/null
 fi
 
 if $saved; then

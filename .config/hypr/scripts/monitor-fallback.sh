@@ -76,7 +76,7 @@ check_monitors() {
     # Already lit: leave it alone. Re-asserting a mode here is what used to
     # knock eDP-1 from its configured 1.6 to 2 on every unplug.
     primary_active "$primary" && return 0
-    hyprctl keyword monitor "$(primary_rule "$primary")"
+    hyprq keyword monitor "$(primary_rule "$primary")"
     swayosd-client --custom-icon video-display --custom-message "$primary enabled (no other displays)"
   fi
 }

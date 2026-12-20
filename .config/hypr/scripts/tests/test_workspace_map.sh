@@ -27,6 +27,8 @@ echo "\$*" >> "$TMP/osd.log"
 STUB
 chmod +x "$TMP/bin/swayosd-client"
 PATH="$TMP/bin:$PATH"
+# hyprq would otherwise follow the live compositor; these tests assert the legacy lines (hyprq-selftest covers the Lua forms).
+export HYPRQ_MODE=legacy
 
 D3='AOC Q27G3G3R3 QOWP3JA001548'
 D1='AOC Q27G3G3R3 QOWP3JA001705'

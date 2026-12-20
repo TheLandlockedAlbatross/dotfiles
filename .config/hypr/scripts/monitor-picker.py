@@ -311,6 +311,25 @@ def rewrite_monitors_conf(configs):
         lines.append(f"monitor = {cfg}\n")
     with open(MONITORS_CONF, "w") as f:
         f.writelines(lines)
+    write_lua_twin(MONITORS_CONF)
+
+
+def write_lua_twin(conf):
+    """Refresh lua-port/monitors.lua (Hyprland 0.57 Lua session) from *conf*.
+
+    hypr_lua_twin.py sits beside this script; it skips machines without a
+    lua-port. A failure is reported on stderr and never blocks the layout.
+    """
+    try:
+        import importlib.util
+        here = os.path.dirname(os.path.realpath(__file__))
+        spec = importlib.util.spec_from_file_location(
+            "hypr_lua_twin", os.path.join(here, "hypr_lua_twin.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.write_twin(conf)
+    except Exception as e:  # noqa: BLE001 - the .conf write already succeeded
+        print(f"monitor-picker: Lua twin not written: {e}", file=sys.stderr)
 
 
 # ── GTK layout editor ─────────────────────────────────────────────────
@@ -723,7 +742,7 @@ class LayoutEditor(Gtk.Window):
         text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
         configs = []
         for line in text.splitlines():
-            m = re.search(r'hyprctl\s+keyword\s+monitor\s+"([^"]+)"', line.strip())
+            m = re.search(r'(?:hyprctl|hyprq)\s+keyword\s+monitor\s+"([^"]+)"', line.strip())
             if m:
                 configs.append(m.group(1))
         return configs
@@ -731,10 +750,11 @@ class LayoutEditor(Gtk.Window):
     # ── command display ───────────────────────────────────────────────
 
     def _build_display_cmd(self):
-        """Shell commands applying the whole (normalized) layout."""
+        """Shell commands applying the whole (normalized) layout (hyprq: the same
+        `keyword monitor` on Hyprland 0.56, translated to hl.monitor on a Lua session)."""
         norm = normalized_positions(self.mons)
         return "\n".join(
-            f'hyprctl keyword monitor "{mon_config_str(m, *norm[m["name"]])}"'
+            f'hyprq keyword monitor "{mon_config_str(m, *norm[m["name"]])}"'
             for m in self.mons
         )
 

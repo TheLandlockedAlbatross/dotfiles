@@ -147,7 +147,7 @@ def launch_obs():
     cmd = "obs"
     if PROFILE_DIR.is_dir() and SCENE_FILE.exists():
         cmd += f" --profile {NAME} --collection {NAME}"
-    subprocess.run(["hyprctl", "dispatch", "exec", cmd], capture_output=True)
+    subprocess.run(["hyprq", "dispatch", "exec", cmd], capture_output=True)
 
 
 def stop_obs():

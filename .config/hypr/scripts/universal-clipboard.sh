@@ -27,6 +27,6 @@ case "$action:$is_terminal" in
   *) exit 1 ;;
 esac
 
-hyprctl dispatch sendkeystate "$mods, $key, down, activewindow" >/dev/null
+hyprq dispatch sendkeystate "$mods, $key, down, activewindow" >/dev/null
 sleep 0.05
-hyprctl dispatch sendkeystate "$mods, $key, up, activewindow" >/dev/null
+hyprq dispatch sendkeystate "$mods, $key, up, activewindow" >/dev/null

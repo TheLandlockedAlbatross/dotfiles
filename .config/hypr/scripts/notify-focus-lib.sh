@@ -85,7 +85,8 @@ nf_raise_alert() {
   local addr="$1" win ws class title idfile id
   win=$(hyprctl clients -j | jq -c --arg a "$addr" '.[] | select(.address == $a)')
   [[ -z "$win" ]] && return 0
-  ws=$(jq -r '.workspace.id' <<<"$win")
+  # name when the workspace has no id (special/named workspaces on Hyprland 0.57)
+  ws=$(jq -r '.workspace.id // .workspace.name' <<<"$win")
   class=$(jq -r '.class // "window"' <<<"$win")
   title=$(jq -r '(if (.title // "") != "" then .title else (.class // "window") end) | .[0:60]' <<<"$win")
   idfile=$(nf_alert_file "$addr")

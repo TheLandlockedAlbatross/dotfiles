@@ -65,7 +65,7 @@ is_owner_window() {
 restore_focus() {
   local now
   now=$(hyprctl activewindow -j | jq -r '.address // empty')
-  [[ -n "$prev_addr" && "$now" == "$1" ]] && hyprctl dispatch focuswindow "address:$prev_addr" >/dev/null
+  [[ -n "$prev_addr" && "$now" == "$1" ]] && hyprq dispatch focuswindow "address:$prev_addr" >/dev/null
   return 0
 }
 
