@@ -234,6 +234,7 @@
 # engines.toml and fleet-guard.service are written per machine by `fleet-pi setup` and stay untracked
 !.local/bin/fleet-pi
 !.local/bin/fleet-pi-test
+!.config/fleet/
 !.config/fleet/brief-qwen.md
 !.config/omarchy/hooks/post-update.d/setup-fleet-local.hook
 # omarchy 3.8.4 commands retired in omarchy 4 but still used by hypr/waybar scripts
