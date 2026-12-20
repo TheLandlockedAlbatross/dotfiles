@@ -8,6 +8,12 @@
 # pilot, labelled with the fleet's name. Chat names are unique across fleets.
 #
 #   fleet spawn <name> [--cwd DIR] [--model M] [-- claude args...]   into the calling pilot's fleet; model: opus
+#   fleet spawn <name> --engine local [--cwd DIR] [--tools read|edit|full] [--thinking L] [--no-sandbox]
+#                                                  a pi chat on this machine's local model, sandboxed to DIR; engine
+#                                                  names come from ~/.config/fleet/engines.toml (fleet-pi engine)
+#   fleet engine [<engine>]                        show or set what the calling pilot's fleet spawns by default (opus, fable, a local engine)
+#   fleet job [options] <prompt> | --brief FILE    one-shot local-model job, queued one at a time (fleet-pi job --help)
+#   fleet jobs                                     running and recent jobs
 #   fleet name [<fleet>]                           show or rename the calling pilot's fleet
 #   fleet ask <name> <prompt> [timeout-seconds]    send, wait for the turn to settle, print the screen
 #   fleet send <name> <prompt>                     send without waiting
@@ -43,7 +49,7 @@ h() { command herdr --session "$SESSION" "$@"; }
 up() {
     h workspace list >/dev/null 2>&1 && return 0
     systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
-    systemd-run --user --quiet --unit="$UNIT" --collect /usr/bin/herdr --session "$SESSION" server
+    systemd-run --user --quiet --unit="$UNIT" --collect -p TimeoutStopSec=30s /usr/bin/herdr --session "$SESSION" server
     for _ in {1..40}; do
         h workspace list >/dev/null 2>&1 && return 0
         sleep 0.25
@@ -172,16 +178,37 @@ fleet_ws_create() {
     echo "$id"
 }
 
+# "pi" for a local-model chat, "claude" otherwise.
+agent_kind() { { h agent get "$1" 2>/dev/null || true; } | jq -r '.result.agent.agent // empty'; }
+
+# What fleet $1 spawns when no --engine is given.
+ENGINES="${XDG_STATE_HOME:-$HOME/.local/state}/fleet/engines.tsv"
+fleet_engine() { local e; e=$(awk -F'\t' -v f="$1" '$1==f {e=$2} END {print e}' "$ENGINES" 2>/dev/null || true); echo "${e:-opus}"; }
+set_engine() {
+    local fleet tmp
+    fleet=$(pilot_fleet)
+    if [[ -z ${1:-} ]]; then fleet_engine "$fleet"; return; fi
+    [[ $1 =~ ^(opus|fable|sonnet|haiku)$ ]] || fleet-pi engine "$1" >/dev/null 2>&1 \
+        || { echo "fleet engine: opus, fable, sonnet, haiku or a local engine ($(fleet-pi engine 2>/dev/null | cut -f1 | paste -sd' '))" >&2; exit 2; }
+    mkdir -p "$(dirname "$ENGINES")"
+    tmp=$(mktemp "$(dirname "$ENGINES")/.engines.XXXXXX")
+    { [[ -r $ENGINES ]] && awk -F'\t' -v f="$fleet" '$1!=f' "$ENGINES"; printf '%s\t%s\n' "$fleet" "$1"; } | sort >"$tmp"
+    mv "$tmp" "$ENGINES"
+    echo "fleet $fleet now spawns $1"
+}
+
 agent_pane() { { h agent get "$1" 2>/dev/null || true; } | jq -r '.result.agent.pane_id // empty'; }
 
 spawn() {
-    local name=${1:?name} cwd=$PWD model=opus fleet
+    local name=${1:?name} cwd=$PWD model= fleet
     shift
-    local -a extra=()
+    local -a extra=() piargs=()
     while (($#)); do
         case $1 in
             --cwd) cwd=$(realpath -e -- "$2" 2>/dev/null) || { echo "fleet spawn: no directory $2" >&2; exit 2; }; shift 2 ;;
-            --model) model=$2; shift 2 ;;
+            --model|--engine) model=$2; shift 2 ;;
+            --tools|--thinking) piargs+=("$1" "$2"); shift 2 ;;
+            --no-sandbox) piargs+=("$1"); shift ;;
             --fleet) echo "fleet spawn: --fleet is gone; chats join the calling pilot's fleet (rename it with: fleet name <fleet>)" >&2; exit 2 ;;
             --) shift; extra=("$@"); break ;;
             *) echo "fleet spawn: unknown option $1" >&2; exit 2 ;;
@@ -190,7 +217,14 @@ spawn() {
     [[ -d $cwd ]] || { echo "fleet spawn: no directory $cwd" >&2; exit 2; }
     up
     fleet=$(pilot_fleet)
+    [[ -n $model ]] || model=$(fleet_engine "$fleet")
     [[ -z $(agent_pane "$name") ]] || { echo "fleet: $name is already running" >&2; exit 1; }
+    # A name from engines.toml (or an alias) is a local-model engine; anything else is a Claude model.
+    local lengine
+    lengine=$(fleet-pi engine "$model" 2>/dev/null) || lengine=
+    [[ -n $lengine || $model =~ ^(opus|fable|sonnet|haiku|mythos|default|opusplan)(\[1m\])?$ || $model == claude-* ]] \
+        || { echo "fleet spawn: unknown engine '$model' (a Claude model, or one of: $(fleet-pi engine 2>/dev/null | cut -f1 | paste -sd' '))" >&2; exit 2; }
+    [[ -z $lengine ]] || fleet-pi ready "$lengine"
     local ws placeholder tab pane
     ws=$(fleet_ws_create "$fleet" "$cwd")
     # A new workspace comes with one empty shell tab; use it for the first chat.
@@ -208,6 +242,20 @@ spawn() {
     fi
     pane=$(h pane list | jq -r --arg t "$tab" '.result.panes[] | select(.tab_id==$t) | .pane_id' | head -1)
     sleep 1
+    if [[ -n $lengine ]]; then
+        # pi runs inside fleet-pi's sandbox, so herdr cannot start it by kind: run it
+        # in the pane, wait for herdr's pi integration to report it, then name it.
+        h pane run "$pane" "fleet-pi launch $(printf '%q' "$name") --engine $lengine ${piargs[*]}" >/dev/null
+        local seen=
+        for _ in {1..40}; do
+            seen=$(h agent list | jq -r --arg p "$pane" '.result.agents[] | select(.pane_id==$p and .agent=="pi") | .pane_id')
+            [[ -n $seen ]] && break
+            sleep 0.5
+        done
+        [[ -n $seen ]] || { echo "fleet: pi did not start in $pane (fleet read it with: fleet herdr pane read $pane)" >&2; exit 1; }
+        h agent rename "$pane" "$name" | jq -r --arg p "$pane" --arg f "$fleet" --arg e "$lengine" 'if .error then "fleet: \(.error.code): \(.error.message)" else "started \(.result.agent.name // "agent") in \($p) (fleet \($f), engine \($e))" end'
+        return
+    fi
     h agent start "$name" --kind claude --pane "$pane" --timeout 60000 -- --model "$model" "${extra[@]}" 2>&1 \
         | jq -r --arg f "$fleet" 'if .error then "fleet: \(.error.code): \(.error.message)" else "started \(.result.agent.name // "agent") in \(.result.agent.pane_id // "pane") (fleet \($f))" end'
 }
@@ -246,7 +294,7 @@ open_chat() {
     focus_chat "$name" || exit 1
     addr=$(attached_window)
     if [[ -n $addr ]]; then
-        hyprctl dispatch focuswindow "address:$addr" >/dev/null
+        hyprq dispatch focuswindow "address:$addr" >/dev/null
     elif [[ -n ${FLEET_OPEN_DRY:-} ]]; then
         echo "would open: omarchy-launch-terminal fleet attach $name"
     else
@@ -350,7 +398,7 @@ status_json() {
         | [ ($ws.result.workspaces // [])[] as $w
             | {name: $w.label,
                chats: [$agents[] | select(.workspace_id==$w.workspace_id)
-                       | {name: (.name // .pane_id), status: (.agent_status // "unknown"), cwd: (.cwd // "")}]}
+                       | {name: (.name // .pane_id), status: (.agent_status // "unknown"), cwd: (.cwd // ""), engine: (if .agent=="pi" then "local" else "claude" end)}]}
             | select(.chats|length>0) ] as $fleets
         | [ $sf[] | select(.sessionId as $s | any(($piloted_ids + $pilots)[]; . == $s) | not)
             | {name: (.name // "pid \(.pid)"), status: (.status // "unknown"), cwd: (.cwd // ""), pid: .pid} ]
@@ -386,16 +434,20 @@ case "${1:-}" in
     spawn) shift; spawn "$@" ;;
     ask)
         up
+        [[ $(agent_kind "${2:?name}") != pi ]] || exec fleet-pi ask "$2" "${3:?prompt}" "${4:-600}"
         t=$(ms "${4:-}" 600)
         h agent prompt "${2:?name}" "${3:?prompt}" --wait --timeout "$t" 2>&1 \
             | say '"state: \(.result.agent.agent_status // .result.status // "settled")"'
         h agent read "$2" --source visible --lines 200 | sed "/^[[:space:]]*$/d"
         ;;
-    send) up; h agent prompt "${2:?name}" "${3:?prompt}" 2>&1 | say '"sent"' ;;
-    wait) t=$(ms "${3:-}" 600); up; h agent wait "${2:?name}" --timeout "$t" 2>&1 | say '.result | tojson' ;;
-    read) up; h agent read "${2:?name}" --source visible --lines "${3:-200}" | sed "/^[[:space:]]*$/d" ;;
+    send) up; [[ $(agent_kind "${2:?name}") != pi ]] || exec fleet-pi send "$2" "${3:?prompt}"; h agent prompt "${2:?name}" "${3:?prompt}" 2>&1 | say '"sent"' ;;
+    wait) t=$(ms "${3:-}" 600); up; [[ $(agent_kind "${2:?name}") != pi ]] || exec fleet-pi wait "$2" "${3:-600}"; h agent wait "${2:?name}" --timeout "$t" 2>&1 | say '.result | tojson' ;;
+    read) up; [[ $(agent_kind "${2:?name}") != pi ]] || exec fleet-pi read "$2" ${3:+"$3"}; h agent read "${2:?name}" --source visible --lines "${3:-200}" | sed "/^[[:space:]]*$/d" ;;
     keys) up; name=${2:?name}; shift 2; h agent send-keys "$name" "$@" 2>&1 | say '"sent"' ;;
     list) list ;;
+    engine) shift; set_engine "$@" ;;
+    job) shift; exec fleet-pi job "$@" ;;
+    jobs) shift; exec fleet-pi jobs "$@" ;;
     name) shift; name_fleet "$@" ;;
     status)
         case "${2:-}" in

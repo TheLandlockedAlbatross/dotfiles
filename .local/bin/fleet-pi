@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+"""fleet-pi: the local-model side of `fleet`. Chats and one-shot jobs run in pi against a
+model served on this machine, inside a write sandbox, with a memory guard. Which model is a
+per-machine setting: an engine is either a recipe `omarchy models` runs (Claudius: Qwen3.8
+Flash Next) or any OpenAI-style endpoint such as llama-swap (Hamlet). `fleet` calls this for chats whose engine is a local model; jobs are run
+directly as `fleet job` (or `fleet-pi job`).
+
+  fleet-pi launch <name> [--engine E] [--tools P] [--thinking L] [--no-sandbox]   run the chat's pi (the pane command)
+  fleet-pi ask <name> <prompt> [timeout-s] [--force]   send, wait for the turn to end, print what it said
+  fleet-pi send <name> <prompt> [--force]
+  fleet-pi wait <name> [timeout-s]
+  fleet-pi read <name> [messages]                      the last messages, from pi's session file
+  fleet-pi ctx <name>                                  tokens in the chat's context, and the cap
+  fleet-pi job [options] <prompt> | --brief FILE       one-shot `pi -p`; queued, one at a time
+      --engine E --name N --cwd DIR --tools read|edit|full --thinking L --timeout S --check CMD --no-sandbox
+      --private-home (home folder empty but for DIR, pi's own files and --ro A:B paths) --hide A:B (paths in DIR read empty)
+  fleet-pi jobs                                        running and recent jobs
+  fleet-pi ready [engine]                              model up (start it if set up), llama-swap unloaded if in the way
+  fleet-pi engine [name]                               list engines, or exit 0 and print the real name if this is one
+  fleet-pi guard [--once] [--dry]                      memory watchdog (unit fleet-guard.service)
+  fleet-pi session <name>                              path of the chat's session file
+  fleet-pi setup [--dry] [--force]                     set this machine up (run by the post-update hook): herdr's pi
+                                                       integration, engines.toml for the model found here, the guard unit
+
+Tool profiles: read = read,grep,find,ls; edit = read + edit,write; full = edit + bash.
+The sandbox (bubblewrap) makes everything read-only except the chat's folder, hides the
+usual secret folders and the user's runtime dir (D-Bus, keyring). The network stays up,
+because the model is reached over loopback.
+
+Settings: ~/.config/fleet/engines.toml (default, [alias], [engine.NAME] backend/recipe or base_url/model,
+ctx_cap, thinking; [guard] soft_mb, hard_mb, psi). The post-update hook setup-fleet-local.hook writes one
+for the machine when none exists.
+Turn ends are read from pi's session file, never from the screen.
+"""
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+
+HOME = os.path.expanduser("~")
+# A systemd user unit may not have these on PATH.
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", "/usr/bin"), "/usr/share/omarchy/bin", f"{HOME}/.local/bin"])
+SESSION = os.environ.get("FLEET_SESSION", "fleet")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or f"{HOME}/.local/state", "fleet", "pi")
+JOBS = os.path.join(os.environ.get("XDG_CACHE_HOME") or f"{HOME}/.cache", "fleet", "jobs")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "fleet", "engines.toml")
+ENDS = ("stop", "length", "error", "aborted")
+PROFILES = {"read": "read,grep,find,ls", "edit": "read,grep,find,ls,edit,write",
+            "full": "read,grep,find,ls,edit,write,bash"}
+# Folders a sandboxed chat cannot see at all.
+SECRETS = (".ssh", ".gnupg", ".mozilla", ".claude", ".codex", ".password-store", ".aws", ".config/gh",
+           ".config/git", ".git/git-crypt", ".local/share/keyrings", ".config/Bitwarden", ".netrc",
+           ".config/rclone", ".config/tailscale", ".local/state/omarchy/agent-accounts")
+ENGINE_DEFAULTS = {"backend": "omarchy", "ctx_cap": 60000, "thinking": "low", "chat_thinking": "medium",
+                   "context_window": 32768, "max_tokens": 16384, "reasoning": True, "api_key": "none",
+                   "llama_swap": False, "evict_llama_swap": True}
+GUARD_DEFAULTS = {"soft_mb": 5000, "hard_mb": 2500, "psi": 10.0, "llama_swap": "http://127.0.0.1:8012"}
+
+
+def conf():
+    """{"default": name, "alias": {}, "engine": {name: settings}, "guard": {}} from engines.toml."""
+    raw = {}
+    try:
+        with open(CONF, "rb") as f:
+            raw = tomllib.load(f)
+    except OSError:
+        pass
+    except tomllib.TOMLDecodeError as e:
+        die(f"{CONF}: {e}")
+    engines = {n: {**ENGINE_DEFAULTS, **v, "name": n} for n, v in (raw.get("engine") or {}).items()}
+    return {"default": raw.get("default") or next(iter(engines), ""), "alias": raw.get("alias") or {},
+            "engine": engines, "guard": {**GUARD_DEFAULTS, **(raw.get("guard") or {})}}
+
+
+def engine(name=None, c=None):
+    """Settings of engine `name` (or an alias of it), the default one when no name is given."""
+    c = c or conf()
+    name = name or c["default"]
+    name = c["alias"].get(name, name)
+    if name not in c["engine"]:
+        die(f"no local engine '{name}' in {CONF}" + (f" (have: {', '.join(c['engine'])})" if c["engine"] else
+            " (no engines set up: run ~/.config/omarchy/hooks/post-update.d/setup-fleet-local.hook)"), 2)
+    return c["engine"][name]
+
+
+def die(msg, code=1):
+    print(f"fleet-pi: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def herdr(*args, timeout=15):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+    p = subprocess.run(["herdr", "--session", SESSION, *args], capture_output=True, text=True, timeout=timeout, env=env)
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return {"error": {"code": "herdr", "message": (p.stdout + p.stderr).strip()[:300]}}
+
+
+def toast(title, body="", urgent=False):
+    if os.environ.get("FLEET_PI_QUIET"):
+        return
+    cmd = ["omarchy-notification-send"] + (["-u", "critical"] if urgent else []) + [title, body]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+# ---------- the model ----------
+
+def overlay(e):
+    """(extension file, provider, model id) that point pi at engine e."""
+    if e["backend"] == "omarchy":
+        p = subprocess.run(["omarchy-models", "overlay", "pi", e["recipe"]], capture_output=True, text=True, timeout=30)
+        lines = [x for x in p.stdout.splitlines() if x.strip()]
+        if len(lines) != 3:
+            die(f"no overlay for {e['recipe']}: is the model set up? ({p.stderr.strip()[:200]})")
+        return lines
+    # A plain endpoint: write the provider extension ourselves, in the shape Omarchy's overlay has.
+    provider = {"name": f"fleet local ({e['name']})", "apiKey": e["api_key"], "api": "openai-completions",
+                "models": [{"type": "chat", "id": e["model"], "name": e["model"], "baseUrl": e["base_url"].rstrip("/"),
+                            "reasoning": bool(e["reasoning"]), "input": ["text"],
+                            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                            "contextWindow": int(e["context_window"]), "maxTokens": int(e["max_tokens"])}]}
+    d = os.path.join(STATE, "overlays")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"pi-{e['name']}.ts")
+    body = ("// Generated by fleet-pi from engines.toml; rewritten on every launch.\n"
+            f'export default function (pi) {{\n  pi.registerProvider("fleet-local", {json.dumps(provider, indent=2)});\n}}\n')
+    tmp = path + f".{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(body)
+    os.replace(tmp, path)
+    return [path, "fleet-local", e["model"]]
+
+
+def endpoint_models(e):
+    req = urllib.request.Request(e["base_url"].rstrip("/") + "/models")
+    if e["api_key"] not in ("", "none") and not e["api_key"].startswith("!"):
+        req.add_header("Authorization", f"Bearer {e['api_key']}")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return [m.get("id") for m in json.load(r).get("data", [])]
+
+
+def model_state(recipe):
+    try:
+        p = subprocess.run(["omarchy-models", "status", "--json"], capture_output=True, text=True, timeout=30)
+        m = json.loads(p.stdout)["models"].get(recipe)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return None
+    return m
+
+
+def llama_swap_running(base):
+    try:
+        with urllib.request.urlopen(base + "/running", timeout=3) as r:
+            return [m.get("model", "?") for m in json.load(r).get("running", [])]
+    except Exception:
+        return []
+
+
+def ready(name=None, quiet=False):
+    """Engine usable: an Omarchy model running (started when only set up) with llama-swap out of
+    its way, or an endpoint that answers and lists the model. Returns the engine's settings."""
+    c = conf()
+    e = engine(name, c)
+    base = c["guard"]["llama_swap"]
+    subprocess.run(["systemctl", "--user", "start", "fleet-guard.service"], capture_output=True)
+    if e["backend"] != "omarchy":
+        try:
+            have = endpoint_models(e)
+        except Exception as err:
+            die(f"engine {e['name']}: {e['base_url']} does not answer ({err})")
+        if e["model"] not in have:
+            die(f"engine {e['name']}: {e['base_url']} has no model {e['model']} (has: {', '.join(map(str, have))[:300]})")
+        if not quiet:
+            print(f"{e['model']} at {e['base_url']} (loads on first use)")
+        return e
+    recipe = e["recipe"]
+    loaded = llama_swap_running(base) if e["evict_llama_swap"] else []
+    if loaded:
+        try:
+            urllib.request.urlopen(base + "/unload", timeout=30).read()
+        except Exception as e:
+            die(f"llama-swap holds {', '.join(loaded)} and would not unload: {e}")
+        toast("fleet: unloaded llama-swap model", ", ".join(loaded) + f" (making room for {recipe})")
+        if not quiet:
+            print(f"unloaded from llama-swap: {', '.join(loaded)}")
+    m = model_state(recipe)
+    if m is None:
+        die(f"{recipe} is not set up (omarchy models use {recipe})")
+    if not (m.get("unit") == "active" and m.get("sub_state") == "running"):
+        if not quiet:
+            print(f"starting {recipe} ...")
+        p = subprocess.run(["omarchy-models", "start", recipe], capture_output=True, text=True, timeout=600)
+        if p.returncode:
+            die(f"could not start {recipe}: {(p.stderr or p.stdout).strip()[:300]}")
+        for _ in range(120):
+            m = model_state(recipe) or {}
+            if m.get("unit") == "active" and m.get("sub_state") == "running":
+                break
+            time.sleep(2)
+        else:
+            die(f"{recipe} did not come up")
+    if not quiet:
+        print(f"{recipe} running")
+    return e
+
+
+# ---------- sandbox and pi command ----------
+
+def sandbox(cwd, rw=(), hide=(), private_home=False, ro=()):
+    """bubblewrap argv: read-only system, writable cwd (+rw), secrets and runtime dir hidden.
+    private_home: the whole home folder is an empty tmpfs, with only cwd, rw, pi's own folder and the `ro` paths
+    bound back (so other clones, git history, caches and notes cannot be read). hide: paths under cwd that read as
+    empty files."""
+    uid = os.getuid()
+    a = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+         "--tmpfs", f"/run/user/{uid}"]
+    if private_home:
+        a += ["--tmpfs", HOME]
+    else:
+        for s in SECRETS:
+            p = os.path.join(HOME, s)
+            if os.path.isdir(p):
+                a += ["--tmpfs", p]
+            elif os.path.exists(p):
+                a += ["--ro-bind", "/dev/null", p]
+    # pi locks and updates files in its own config dir; its code and credentials stay read-only.
+    agent = os.path.join(HOME, ".pi", "agent")
+    if os.path.isdir(agent):
+        a += ["--bind", agent, agent]
+        for keep in ("extensions", "skills", "settings.json", "auth.json"):
+            p = os.path.join(agent, keep)
+            if os.path.exists(p):
+                a += ["--ro-bind", p, p]
+    for p in ro:
+        if p and os.path.exists(p):
+            a += ["--ro-bind", p, p]
+    for d in (cwd, *rw):
+        a += ["--bind", d, d]
+    for h in hide:
+        p = os.path.join(cwd, h)
+        if os.path.isfile(p):
+            a += ["--ro-bind", "/dev/null", p]
+        elif os.path.isdir(p):
+            a += ["--tmpfs", p]
+    return a + ["--chdir", cwd]
+
+
+def pi_argv(e, session_dir, tools, thinking):
+    ext, provider, model = overlay(e)
+    if tools not in PROFILES:
+        die(f"unknown tool profile {tools} (read, edit, full)")
+    return ["pi", "--extension", ext, "--provider", provider, "--model", model, "--session-dir", session_dir,
+            "--tools", PROFILES[tools], "--thinking", thinking, "--no-mcp", "--offline"]
+
+
+def chat_dir(name):
+    return os.path.join(STATE, "chats", name)
+
+
+def session_file(name):
+    d = chat_dir(name)
+    files = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith(".jsonl")]
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def launch(argv):
+    name, tools, thinking, sb, eng = None, "full", None, True, None
+    it = iter(argv)
+    for a in it:
+        if a == "--tools": tools = next(it)
+        elif a == "--engine": eng = next(it)
+        elif a == "--thinking": thinking = next(it)
+        elif a == "--no-sandbox": sb = False
+        else: name = a
+    if not name:
+        die("launch <name>", 2)
+    e = engine(eng)
+    d = chat_dir(name)
+    if os.path.isdir(d):  # a chat of this name ran before: keep its sessions out of the new one's way
+        old = os.path.join(STATE, "old")
+        os.makedirs(old, exist_ok=True)
+        os.replace(d, os.path.join(old, f"{name}-{time.strftime('%m%d-%H%M%S')}"))
+    os.makedirs(d, exist_ok=True)
+    cwd = os.getcwd()
+    with open(os.path.join(d, "meta.json"), "w") as f:
+        json.dump({"name": name, "engine": e["name"], "cwd": cwd, "tools": tools, "sandbox": sb, "started": time.time()}, f)
+    cmd = pi_argv(e, d, tools, thinking or e["chat_thinking"])
+    if sb:
+        cmd = sandbox(cwd, rw=(d,)) + cmd
+    os.execvp(cmd[0], cmd)
+
+
+# ---------- reading a session ----------
+
+def records(path, start=0):
+    out = []
+    try:
+        with open(path) as f:
+            for i, raw in enumerate(f):
+                if i < start:
+                    continue
+                try:
+                    out.append(json.loads(raw))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def count(path):
+    try:
+        with open(path, "rb") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return 0
+
+
+def msg(r):
+    return r.get("message") or {} if r.get("type") == "message" else {}
+
+
+def text_of(m):
+    return "\n".join(b.get("text", "") for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "text").strip()
+
+
+def tools_of(recs):
+    return [b.get("name", "?") for r in recs for b in (msg(r).get("content") or [])
+            if isinstance(b, dict) and b.get("type") == "toolCall"]
+
+
+def ended(recs):
+    """The assistant message that ended the turn, if the newest record is one."""
+    for r in reversed(recs):
+        m = msg(r)
+        if not m:
+            continue
+        return m if m.get("role") == "assistant" and m.get("stopReason") in ENDS else None
+    return None
+
+
+def ctx_tokens(path):
+    for r in reversed(records(path)):
+        u = msg(r).get("usage") or {}
+        if u.get("totalTokens"):
+            return int(u["totalTokens"])
+    return 0
+
+
+def wait_end(name, n0, timeout, need_new=True):
+    """Wait for a turn-ending assistant record after line n0. Returns (message|None, records, seconds)."""
+    t0 = time.time()
+    path = None
+    while time.time() - t0 < timeout:
+        path = path or session_file(name)
+        if path:
+            recs = records(path, n0)
+            m = ended(recs) if (recs or not need_new) else None
+            if m:
+                return m, recs, time.time() - t0
+        time.sleep(1)
+    return None, records(path, n0) if path else [], time.time() - t0
+
+
+def report(m, recs, secs):
+    if not m:
+        print(f"[no end of turn after {secs:.0f}s; {len(recs)} new records, tools: {' '.join(tools_of(recs)) or 'none'}]")
+        return 124
+    u = m.get("usage") or {}
+    print(f"[{m.get('stopReason')} in {secs:.0f}s, ctx {u.get('totalTokens', '?')}, out {u.get('output', '?')}, "
+          f"tools: {' '.join(tools_of(recs)) or 'none'}]")
+    print(text_of(m) or (m.get("errorMessage") or "(no text)"))
+    return 0 if m.get("stopReason") == "stop" else 1
+
+
+def chat_engine(name):
+    """Settings of the engine a chat was launched on (the default engine when unknown)."""
+    c = conf()
+    try:
+        with open(os.path.join(chat_dir(name), "meta.json")) as f:
+            n = json.load(f).get("engine")
+    except (OSError, ValueError):
+        n = None
+    return engine(n if n in c["engine"] else None, c)
+
+
+def check_cap(name, force):
+    path = session_file(name)
+    cap = int(chat_engine(name)["ctx_cap"])
+    used = ctx_tokens(path) if path else 0
+    if used > cap and not force:
+        die(f"{name} holds {used} tokens, over the {cap} cap. Have it write its report, stop it and spawn a fresh chat "
+            f"(or pass --force).", 3)
+    return path
+
+
+def send(name, prompt, force=False):
+    path = check_cap(name, force)
+    n0 = count(path) if path else 0
+    r = herdr("agent", "prompt", name, prompt)
+    if r.get("error"):
+        die(f"{r['error'].get('code')}: {r['error'].get('message')}")
+    return n0
+
+
+def cmd_ask(argv):
+    force = "--force" in argv
+    argv = [a for a in argv if a != "--force"]
+    if len(argv) < 2:
+        die("ask <name> <prompt> [timeout-s]", 2)
+    name, prompt = argv[0], argv[1]
+    timeout = int(argv[2]) if len(argv) > 2 else 600
+    n0 = send(name, prompt, force)
+    sys.exit(report(*wait_end(name, n0, timeout)))
+
+
+def cmd_wait(argv):
+    if not argv:
+        die("wait <name> [timeout-s]", 2)
+    timeout = int(argv[1]) if len(argv) > 1 else 600
+    path = session_file(argv[0])
+    # Already at rest: report the last turn. Otherwise wait for the running one to end.
+    m, recs, secs = wait_end(argv[0], 0, timeout, need_new=False) if path else (None, [], 0)
+    sys.exit(report(m, recs[-12:], secs))
+
+
+def cmd_read(argv):
+    if not argv:
+        die("read <name> [messages]", 2)
+    path = session_file(argv[0])
+    if not path:
+        die(f"no session yet for {argv[0]}")
+    n = int(argv[1]) if len(argv) > 1 else 6
+    rows = []
+    for r in records(path):
+        m = msg(r)
+        if not m:
+            continue
+        role = m.get("role")
+        if role == "user":
+            rows.append("> " + text_of(m)[:2000])
+        elif role == "assistant":
+            calls = [b for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "toolCall"]
+            for b in calls:
+                a = b.get("arguments") or {}
+                rows.append(f"  [{b.get('name')}] {str(a.get('command') or a.get('path') or a.get('pattern') or '')[:200]}")
+            if text_of(m):
+                rows.append(text_of(m))
+    print("\n".join(rows[-n:]))
+
+
+def cmd_ctx(argv):
+    if not argv:
+        die("ctx <name>", 2)
+    path = session_file(argv[0])
+    print(f"{ctx_tokens(path) if path else 0} of cap {chat_engine(argv[0])['ctx_cap']}")
+
+
+# ---------- one-shot jobs ----------
+
+def cmd_job(argv):
+    o = {"engine": "", "name": "", "cwd": os.getcwd(), "tools": "read", "thinking": None, "timeout": 600, "check": "", "brief": "", "sandbox": True,
+         "hide": "", "ro": "", "private": False}
+    words = []
+    it = iter(argv)
+    for a in it:
+        if a == "--no-sandbox": o["sandbox"] = False
+        elif a == "--private-home": o["private"] = True
+        elif a.startswith("--") and a[2:] in o and a[2:] not in ("sandbox", "private"): o[a[2:]] = next(it)
+        elif a.startswith("--"): die(f"job: unknown option {a}", 2)
+        else: words.append(a)
+    prompt = " ".join(words)
+    if o["brief"]:
+        with open(o["brief"]) as f:
+            prompt = f.read() + ("\n\n" + prompt if prompt else "")
+    if not prompt.strip():
+        die("job <prompt> | --brief FILE", 2)
+    cwd = os.path.realpath(o["cwd"])
+    if not os.path.isdir(cwd):
+        die(f"no directory {cwd}", 2)
+    jid = time.strftime("%m%d-%H%M%S") + "-" + (o["name"] or "job") + f"-{os.getpid()}"
+    jdir = os.path.join(JOBS, jid)
+    os.makedirs(os.path.join(jdir, "session"))
+    with open(os.path.join(jdir, "prompt.md"), "w") as f:
+        f.write(prompt)
+    meta = {"id": jid, "cwd": cwd, "tools": o["tools"], "check": o["check"], "queued": time.time(), "state": "queued", "pid": os.getpid()}
+
+    def save():
+        tmp = os.path.join(jdir, ".meta")
+        with open(tmp, "w") as f:
+            json.dump(meta, f)
+        os.replace(tmp, os.path.join(jdir, "meta.json"))
+
+    save()
+    e = ready(o["engine"] or None, quiet=True)
+    meta["engine"] = e["name"]
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(os.path.join(STATE, "job.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"[{jid}: queued behind a running job]", file=sys.stderr)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    cmd = pi_argv(e, os.path.join(jdir, "session"), o["tools"], o["thinking"] or e["thinking"]) + ["-p", prompt]
+    if o["sandbox"]:
+        ext = cmd[cmd.index("--extension") + 1]
+        keep = [ext, os.path.join(HOME, ".config", "omarchy", "agent-local")] + [x for x in o["ro"].split(os.pathsep) if x]
+        cmd = sandbox(cwd, rw=(jdir,), hide=[x for x in o["hide"].split(os.pathsep) if x], private_home=o["private"],
+                      ro=keep if o["private"] else ()) + cmd
+    meta.update(state="running", started=time.time())
+    t0 = time.time()
+    with open(os.path.join(jdir, "out.txt"), "w") as out, open(os.path.join(jdir, "err.txt"), "w") as err:
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        meta["pgid"] = p.pid
+        save()
+        try:
+            rc = p.wait(timeout=int(o["timeout"]))
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+            rc = 124
+    lock.close()
+    secs = time.time() - t0
+    with open(os.path.join(jdir, "out.txt")) as f:
+        answer = f.read().strip()
+    sess = [os.path.join(r, x) for r, _, fs in os.walk(os.path.join(jdir, "session")) for x in fs if x.endswith(".jsonl")]
+    recs = records(sess[0]) if sess else []
+    used = ctx_tokens(sess[0]) if sess else 0
+    state = "done" if rc == 0 else ("timeout" if rc == 124 else ("killed" if rc < 0 else "failed"))
+    check_rc = None
+    if o["check"] and rc == 0:
+        cp = subprocess.run(["bash", "-c", o["check"]], cwd=cwd, capture_output=True, text=True, timeout=600)
+        check_rc = cp.returncode
+        with open(os.path.join(jdir, "check.txt"), "w") as f:
+            f.write(cp.stdout + cp.stderr)
+        state = "done" if check_rc == 0 else "check-failed"
+    meta.update(state=state, rc=rc, seconds=round(secs, 1), ctx=used, tools_used=tools_of(recs), check_rc=check_rc)
+    meta.pop("pgid", None)
+    save()
+    print(f"[{jid}: {state} in {secs:.0f}s, ctx {used}, tools: {' '.join(tools_of(recs)) or 'none'}"
+          + (f", check exit {check_rc}" if check_rc is not None else "") + f"; files in {jdir}]")
+    print(answer if answer else "(no output; see err.txt)")
+    if check_rc:
+        print("--- check output ---")
+        with open(os.path.join(jdir, "check.txt")) as f:
+            print(f.read().strip()[-2000:])
+    sys.exit(0 if state == "done" else (124 if state == "timeout" else 3 if state == "check-failed" else 1))
+
+
+def job_metas():
+    out = []
+    try:
+        names = sorted(os.listdir(JOBS))
+    except OSError:
+        return out
+    for n in names:
+        try:
+            with open(os.path.join(JOBS, n, "meta.json")) as f:
+                out.append(json.load(f))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def alive(pid):
+    return bool(pid) and os.path.exists(f"/proc/{pid}")
+
+
+def cmd_jobs(argv):
+    for m in job_metas()[-int(argv[0]) if argv else -15:]:
+        st = m.get("state")
+        if st in ("queued", "running") and not alive(m.get("pid")):
+            st = "lost"
+        print(f"{m['id']}\t{st}\t{m.get('seconds', '')}\t{m.get('tools', '')}\t{m.get('cwd', '')}")
+
+
+# ---------- memory guard ----------
+
+def mem():
+    avail = 0
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) // 1024
+    psi = 0.0
+    try:
+        with open("/proc/pressure/memory") as f:
+            psi = float(f.readline().split()[1].split("=")[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return avail, psi
+
+
+def interrupt_all(dry):
+    """Escape every pi chat in the fleet session and end running jobs. Returns what it touched."""
+    hit = []
+    for a in (herdr("agent", "list").get("result") or {}).get("agents", []):
+        if a.get("agent") == "pi" and a.get("name"):
+            hit.append(a["name"])
+            if not dry:
+                herdr("agent", "send-keys", a["name"], "esc")
+    for m in job_metas():
+        if m.get("state") == "running" and m.get("pgid") and alive(m.get("pid")):
+            hit.append(m["id"])
+            if not dry:
+                try:
+                    os.killpg(m["pgid"], signal.SIGTERM)
+                except OSError:
+                    pass
+    return hit
+
+
+def cmd_guard(argv):
+    once, dry = "--once" in argv, "--dry" in argv
+    g = conf()["guard"]
+    fake = os.environ.get("FLEET_GUARD_FAKE")  # "avail_mb psi", for tests
+    log = os.path.join(STATE, "guard.log")
+    os.makedirs(STATE, exist_ok=True)
+    last_log = 0
+
+    def note(s):
+        with open(log, "a") as f:
+            f.write(f"{time.strftime('%F %T')} {s}\n")
+        print(s, flush=True)
+
+    while True:
+        avail, psi = (int(fake.split()[0]), float(fake.split()[1])) if fake else mem()
+        if avail < g["hard_mb"]:
+            engines = conf()["engine"].values()  # read again each time: the file may have changed
+            recipes = sorted({e["recipe"] for e in engines if e["backend"] == "omarchy" and e.get("recipe")})
+            swap = any(e["backend"] != "omarchy" and e["llama_swap"] for e in engines)
+            what = recipes + (["llama-swap models"] if swap else [])
+            note(f"HARD avail={avail}MB psi={psi}: stopping {', '.join(what) or 'nothing'}" + (" (dry)" if dry else ""))
+            if not dry:
+                interrupt_all(False)
+                for r in recipes:
+                    subprocess.run(["omarchy-models", "stop", r], capture_output=True, timeout=120)
+                if swap:
+                    try:
+                        urllib.request.urlopen(g["llama_swap"] + "/unload", timeout=60).read()
+                    except Exception:
+                        pass
+                toast("fleet guard: stopped the local model", f"{avail} MB of memory was left. Local chats and jobs are down.", True)
+            if once:
+                return
+            time.sleep(30)
+        elif avail < g["soft_mb"] or psi > g["psi"]:
+            hit = interrupt_all(dry)
+            note(f"SOFT avail={avail}MB psi={psi}: interrupted {', '.join(hit) or 'nothing'}" + (" (dry)" if dry else ""))
+            if hit and not dry:
+                toast("fleet guard: interrupted local-model work", f"{avail} MB of memory left. Stopped: {', '.join(hit)}", True)
+            if once:
+                return
+            time.sleep(10)
+        else:
+            if time.time() - last_log > 60:
+                with open(log, "a") as f:
+                    f.write(f"{time.strftime('%F %T')} ok avail={avail}MB psi={psi}\n")
+                last_log = time.time()
+            if once:
+                print(f"ok avail={avail}MB psi={psi}")
+                return
+        time.sleep(2)
+
+
+# ---------- per-machine setup (post-update hook) ----------
+
+AUTO = "# auto-generated by fleet-pi setup"
+PREFER = ("qwen3.8-27b-96k", "qwen3.8-27b", "qwen3.6-27b-40k", "qwen3.6-27b", "qwen3.6-35b-a3b")
+UNIT_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "systemd", "user")
+
+
+def mem_total_mb():
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    return 0
+
+
+def llama_swap_window(model):
+    """Context size llama-swap gives `model`, read from the config its service runs with, or None."""
+    import re
+    try:
+        cmdline = subprocess.run(["systemctl", "--user", "show", "llama-swap.service", "-p", "ExecStart", "--value"],
+                                 capture_output=True, text=True, timeout=5).stdout
+        path = re.search(r"--config[ =](\S+)", cmdline).group(1)
+        text = open(path).read()
+    except Exception:
+        return None
+    block = re.search(rf"^  {re.escape(model)}:\n((?:    .*\n|\s*\n)+)", text, re.M)
+    if not block:
+        return None
+    m = re.search(r"(?:^|\s)(?:-c|--ctx-size)\s+(\d+)", block.group(1))
+    return int(m.group(1)) if m else None
+
+
+def detect():
+    """The engine this machine should use, as (settings dict, unit that serves it) or (None, reason).
+    An Omarchy model that is already set up wins; else a llama-swap model. Nothing is downloaded or started."""
+    total = mem_total_mb()
+    if shutil.which("omarchy-models"):
+        try:
+            st = json.loads(subprocess.run(["omarchy-models", "status", "--json"], capture_output=True, text=True, timeout=30).stdout)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            st = {}
+        text = {r: m for r, m in (st.get("models") or {}).items() if m.get("kind") == "text" and m.get("fits") is not False and not m.get("error")}
+        pick = st.get("last") if st.get("last") in text else next(iter(text), None)
+        if pick:
+            m = text[pick]
+            ctx = int(m.get("ctx") or 32768)
+            ram = float((m.get("observed") or {}).get("ram_used_gib") or 0) * 1024
+            return ({"backend": "omarchy", "recipe": pick, "ctx_cap": min(60000, int(ctx * 0.6)),
+                     "evict_llama_swap": ram > total / 2}, f"omarchy-agent-local-model-{pick}.service")
+    base = GUARD_DEFAULTS["llama_swap"]
+    try:
+        with urllib.request.urlopen(base + "/v1/models", timeout=5) as r:
+            ids = [m.get("id") for m in json.load(r).get("data", [])]
+    except Exception:
+        return None, "no Omarchy text model is set up and llama-swap does not answer at " + base
+    want = [x for x in os.environ.get("FLEET_LOCAL_MODELS", "").split() if x] or list(PREFER)
+    pick = next((x for x in want if x in ids), None) or next((x for x in ids if "vl" not in x and "vision" not in x), None)
+    if not pick:
+        return None, "llama-swap lists no text model"
+    window = llama_swap_window(pick) or 32768
+    return ({"backend": "endpoint", "base_url": base + "/v1", "model": pick, "context_window": window,
+             "ctx_cap": min(60000, int(window * 0.6)), "llama_swap": True, "evict_llama_swap": False}, "llama-swap.service")
+
+
+def toml_value(v):
+    return ("true" if v else "false") if isinstance(v, bool) else json.dumps(v)
+
+
+def cmd_setup(argv):
+    dry, force = "--dry" in argv, "--force" in argv
+    problems = []
+
+    def step(n, text):
+        print(f"[{n}] {text}", flush=True)
+
+    # 1. the tools
+    missing = [t for t in ("pi", "bwrap", "herdr", "fleet") if not shutil.which(t)]
+    step(1, "tools: " + ("all present" if not missing else "MISSING " + ", ".join(missing)))
+    if missing:
+        problems.append("missing " + ", ".join(missing))
+    # 2. herdr's pi integration, so herdr sees working/idle and the session file
+    if "herdr" not in missing:
+        st = subprocess.run(["herdr", "integration", "status"], capture_output=True, text=True).stdout
+        line = next((l for l in st.splitlines() if l.startswith("pi:")), "pi: unknown")
+        if "current" in line:
+            step(2, "herdr pi integration: current")
+        else:
+            step(2, f"herdr pi integration: {line.split('(')[0].strip()} -> installing" + (" (dry)" if dry else ""))
+            if not dry and subprocess.run(["herdr", "integration", "install", "pi"], capture_output=True).returncode:
+                problems.append("herdr integration install pi failed")
+    # 3. engines.toml for the model this machine has
+    existing = None
+    try:
+        existing = open(CONF).read()
+    except OSError:
+        pass
+    unit = None
+    if existing is not None and not existing.startswith(AUTO) and not force:
+        e = conf()["engine"]
+        d = e.get(conf()["default"]) or {}
+        unit = (f"omarchy-agent-local-model-{d.get('recipe')}.service" if d.get("backend") == "omarchy"
+                else "llama-swap.service" if d.get("llama_swap") else None)
+        step(3, f"engines.toml: hand-edited, left alone ({', '.join(e) or 'no engines'})")
+    else:
+        found, unit = detect()
+        if not found:
+            step(3, f"engines.toml: nothing to point at ({unit})")
+            problems.append(unit)
+            unit = None
+        else:
+            total = mem_total_mb()
+            soft = max(3000, min(6000, total * 5 // 100))
+            ident = found.get("recipe") or found.get("model")
+            lines = [AUTO + f" on {time.strftime('%F')} for {os.uname().nodename} ({total // 1024} GiB RAM).",
+                     "# It is rewritten after every Omarchy update while this first line stays; delete the line to keep your edits.",
+                     "", 'default = "local"', ""]
+            if "qwen" in ident.lower():
+                lines += ["[alias]", 'qwen = "local"', ""]
+            lines += ["[engine.local]"] + [f"{k} = {toml_value(v)}" for k, v in found.items()]
+            lines += ['thinking = "low"', 'chat_thinking = "medium"', "", "[guard]", f"soft_mb = {soft}   # interrupt local chats and jobs below this much available memory",
+                      f"hard_mb = {soft // 2}   # stop the model below this", "psi = 10.0", f'llama_swap = "{GUARD_DEFAULTS["llama_swap"]}"', ""]
+            body = "\n".join(lines)
+            same = existing is not None and existing.split("\n", 1)[-1] == body.split("\n", 1)[-1]
+            step(3, f"engines.toml: {found['backend']} {ident}, ctx cap {found['ctx_cap']}, guard {soft}/{soft // 2} MB"
+                 + (" (unchanged)" if same else " -> written") + (" (dry)" if dry and not same else ""))
+            if not dry and not same:
+                os.makedirs(os.path.dirname(CONF), exist_ok=True)
+                tmp = CONF + f".{os.getpid()}"
+                with open(tmp, "w") as f:
+                    f.write(body)
+                os.replace(tmp, CONF)
+    # 4. the guard, tied to whatever serves the model
+    unit_path = os.path.join(UNIT_DIR, "fleet-guard.service")
+    bind = f"BindsTo={unit}\nAfter={unit}\n" if unit else ""
+    text = ("[Unit]\nDescription=fleet guard: memory watchdog while the local model is loaded\n" + bind +
+            f"\n[Service]\nExecStart={os.path.realpath(__file__)} guard\nRestart=on-failure\nRestartSec=2\nNice=-5\n"
+            f"\n[Install]\nWantedBy={unit or 'default.target'}\n")
+    try:
+        cur = open(unit_path).read()
+    except OSError:
+        cur = None
+    if unit is None and cur is None:
+        step(4, "guard unit: skipped (no engine)")
+    elif cur == text:
+        on = subprocess.run(["systemctl", "--user", "is-enabled", "fleet-guard.service"], capture_output=True, text=True).stdout.strip()
+        step(4, f"guard unit: current ({on})")
+        if on != "enabled" and not dry:
+            subprocess.run(["systemctl", "--user", "enable", "fleet-guard.service"], capture_output=True)
+    else:
+        step(4, f"guard unit: bound to {unit or 'nothing'} -> written and enabled" + (" (dry)" if dry else ""))
+        if not dry:
+            os.makedirs(UNIT_DIR, exist_ok=True)
+            with open(unit_path, "w") as f:
+                f.write(text)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+            subprocess.run(["systemctl", "--user", "reenable", "fleet-guard.service"], capture_output=True)
+            active = unit and subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True).stdout.strip() == "active"
+            subprocess.run(["systemctl", "--user", "restart" if active else "stop", "fleet-guard.service"], capture_output=True)
+    # 5. offline self-test
+    test = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fleet-pi-test")
+    if os.path.exists(test):
+        ok = subprocess.run([sys.executable, test], capture_output=True, env={**os.environ, "FLEET_PI_QUIET": "1"}).returncode == 0
+        step(5, "self-test: " + ("passed" if ok else "FAILED (run fleet-pi-test)"))
+        if not ok:
+            problems.append("fleet-pi-test failed")
+    else:
+        step(5, "self-test: fleet-pi-test not installed")
+    if problems:
+        print("fleet-pi setup: " + "; ".join(problems))
+        sys.exit(1)
+    print("fleet-pi setup: ok. Nothing was downloaded or started; `fleet spawn <name> --engine local` uses it.")
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd, rest = a[0], a[1:]
+    if cmd == "launch": launch(rest)
+    elif cmd == "ask": cmd_ask(rest)
+    elif cmd == "send":
+        send(rest[0], rest[1], "--force" in rest)
+        print("sent")
+    elif cmd == "wait": cmd_wait(rest)
+    elif cmd == "read": cmd_read(rest)
+    elif cmd == "ctx": cmd_ctx(rest)
+    elif cmd == "job": cmd_job(rest)
+    elif cmd == "jobs": cmd_jobs(rest)
+    elif cmd == "ready": ready(rest[0] if rest else None)
+    elif cmd == "engine":
+        c = conf()
+        if rest:
+            name = c["alias"].get(rest[0], rest[0])
+            if name not in c["engine"]:
+                sys.exit(1)
+            print(name)
+        else:
+            for n, e in c["engine"].items():
+                al = [a for a, t in c["alias"].items() if t == n]
+                print(f"{n}{' (default)' if n == c['default'] else ''}\t{e['backend']}\t{e.get('recipe') or e.get('model')}"
+                      + (f"\talso: {', '.join(al)}" if al else ""))
+    elif cmd == "guard": cmd_guard(rest)
+    elif cmd == "setup": cmd_setup(rest)
+    elif cmd == "session": print(session_file(rest[0]) or "")
+    else: die(f"unknown command {cmd}", 2)
+
+
+if __name__ == "__main__":
+    main()
