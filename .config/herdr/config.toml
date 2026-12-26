@@ -129,6 +129,12 @@ window_title = "{hostname}: {workspace}"
 # $ctx is the context-window usage reported by plugins/tla.recent/ctx-statusline.py.
 claude = [["state_icon", "state_text", { token = "$ctx", dim = true }, "workspace", "tab"], ["terminal_title_stripped"]]
 
+# Sound when an agent finishes or needs attention in another workspace: two short ticks
+# rising a major sixth (784 Hz then 1319 Hz, 130 ms apart), a sibling of the Tink terminal bell.
+[ui.sound]
+enabled = true
+path = "sounds/notification.mp3"
+
 [update]
 # pacman installs and updates herdr. Its own check would tell you to run
 # `herdr update`, which can't replace the packaged /usr/bin/herdr.

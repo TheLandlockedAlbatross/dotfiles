@@ -132,6 +132,8 @@
 !.config/tmux/tmux.conf
 !.config/herdr/
 !.config/herdr/config.toml
+!.config/herdr/sounds/
+!.config/herdr/sounds/notification.mp3
 !.config/tensaku/
 !.config/tensaku/state.toml
 !.config/herdr/plugins/
@@ -161,6 +163,9 @@
 !.local/
 !.local/share/
 !.local/share/encrypted_MEO_who_setup.tar.zst
+# Terminal bell sound (Hyprland 0.57 misc:bell_sound points here, set per machine)
+!.local/share/sounds/
+!.local/share/sounds/Tink.ogg
 # malvolio (macOS) additions
 !.aerospace.toml
 !.config/sketchybar/
