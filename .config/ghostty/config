@@ -9,6 +9,9 @@ config-file = ?"~/.local/state/omarchy/current/theme/ghostty.conf"
 font-family = "FiraCode Nerd Font"
 font-style = Regular
 font-size = 9
+# Fira Code sets its lines tighter than JetBrains Mono did in foot (1.2 vs 1.32 em);
+# open them up to the old row height.
+adjust-cell-height = 10%
 # Keep ligatures joined even when the cursor is on them
 font-shaping-break = no-cursor
 
